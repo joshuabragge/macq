@@ -93,3 +93,7 @@ secrets in command arguments.
 ```sh
 tests/run.sh    # fake jobs only; does not touch your real queue
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
