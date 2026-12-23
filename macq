@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""macq: one shared queue for heavy builds and tests on one Mac.
+
+usage:
+  macq run -- <command> [args...]   join the queue, wait, run it here, return its exit code
+  macq status                       what is running, who is waiting, expected starts
+
+Waiting can outlast a session's command time limit. Start it detached and check back:
+
+  LOG=$(mktemp -t macq)
+  nohup macq run -- scripts/ci-local.sh > "$LOG" 2>&1 &
+  macq status          # your place and expected start
+  tail "$LOG"          # "macq: finished, exit N" is the last line when done
+
+Notes:
+  * One job at a time, first come first served. Run from your own git worktree.
+  * Nothing already running is ever stopped. A job also waits for any xcodebuild,
+    swift test or ci-local.sh that was started without macq.
+  * If the commit or clean/dirty state changes while you wait, the output says
+    CODE CHANGED. It does not notice new edits to a tree that was already dirty.
+  * Expected start is the median of up to 10 successful runs of the same command
+    in the same project, else "unknown".
+  * Killing your own "macq run" leaves the queue, and passes the signal to your command
+    and everything it started. The slot is freed once they have all gone.
+  * Inside an xcodebuild, swift test or ci-local.sh started without macq, "macq run"
+    runs at once rather than waiting on its own parent.
+  * State is in ~/.macq/ (override: MACQ_HOME).
+"""
+import contextlib
+import fcntl
+import json
+import os
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import uuid
+
+DEFAULT_WATCH = ("xcodebuild", "swift-test", "ci-local.sh")
+KEEP_DURATIONS = 10
+MAX_COMMANDS = 200
+SHELLS = ("sh", "bash", "zsh", "dash")
+FORWARD = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+HOME = os.path.expanduser(os.environ.get("MACQ_HOME") or "~/.macq")
+POLL = float(os.environ.get("MACQ_POLL") or 1.0)
+WATCH = tuple(os.environ["MACQ_WATCH"].split(",")) if os.environ.get("MACQ_WATCH") else DEFAULT_WATCH
+
+
+def say(message):
+    print("macq: " + message, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- processes
+
+def ps(args):
+    """ps output lines, or None when ps itself could not be trusted."""
+    env = dict(os.environ, LC_ALL="C", TZ="UTC")  # start times must compare equal across sessions
+    try:
+        done = subprocess.run(["/bin/ps"] + args, capture_output=True, text=True, env=env, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # exit 1 with no complaint just means "none of those pids exist"
+    if done.returncode != 0 and (done.stderr.strip() or done.returncode != 1):
+        return None
+    return done.stdout.splitlines()
+
+
+def start_times(pids):
+    """{pid: start time} for the live (non-zombie) ones, or None if unknown."""
+    lines = ps(["-o", "pid=,stat=,lstart=", "-p", ",".join(str(p) for p in sorted(pids))])
+    if lines is None:
+        return None
+    found = {}
+    for line in lines:
+        parts = line.split(None, 2)
+        if len(parts) == 3 and not parts[1].startswith("Z"):
+            found[int(parts[0])] = parts[2].strip()
+    return found
+
+
+def watched_name(comm, command, watch):
+    """The watched build a process is, or None. comm is its executable, command its argv."""
+    name = os.path.basename(comm).lstrip("-")
+    args = command[len(comm):].strip() if command.startswith(comm) else command.partition(" ")[2]
+    if name in watch:
+        return name
+    if name in ("swift", "swift-driver") and "swift-test" in watch and args.split()[:1] == ["test"]:
+        return "swift test"
+    if name in SHELLS:
+        script = script_of(args)
+        for wanted in watch:
+            if script is None or not wanted.endswith(".sh"):
+                continue
+            hit = re.match(r"(.*?/)?%s(?:\s|$)" % re.escape(wanted), script)
+            if not hit:
+                continue
+            folder = hit.group(1) or ""
+            # ps does not quote, so a space is only believed inside one absolute path;
+            # anything else is another script's argument
+            if " " not in folder or (folder.startswith("/") and
+                                     not re.search(r" [/-]|\.\w+ ", folder)):
+                return wanted
+    return None
+
+
+def script_of(args):
+    """A shell's arguments from the script onwards, or None if it was given -c."""
+    while args.startswith(("-", "+")):
+        option, _, args = args.partition(" ")
+        args = args.lstrip()
+        if option.startswith("--"):
+            if option in ("--rcfile", "--init-file"):
+                args = args.partition(" ")[2].lstrip()
+        else:
+            if "c" in option:
+                return None  # a -c string only mentions the script
+            if option[-1] in "oO":
+                args = args.partition(" ")[2].lstrip()
+    return args
+
+
+def process_table():
+    """({pid: parent}, {pid: watched name}) for the live processes, or None if ps failed."""
+    lines = ps(["-axww", "-o", "pid=,ppid=,stat=,comm="])
+    if lines is None:
+        return None
+    parents, candidates = {}, {}
+    for line in lines:
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid = int(parts[0])
+        parents[pid] = int(parts[1])
+        name = os.path.basename(parts[3]).lstrip("-")
+        if not parts[2].startswith("Z") and (name in WATCH or name in SHELLS or
+                                             name in ("swift", "swift-driver")):
+            candidates[pid] = parts[3]
+    found = {}
+    if candidates:  # full command lines only for the processes that could be a build
+        commands = ps(["-ww", "-o", "pid=,command=", "-p", ",".join(map(str, candidates))])
+        if commands is None:
+            return None
+        for line in commands:
+            pid, _, command = line.strip().partition(" ")
+            name = watched_name(candidates[int(pid)], command.strip(), WATCH)
+            if name:
+                found[int(pid)] = name
+    return parents, found
+
+
+def ancestors(pid, parents):
+    seen = set()
+    while pid in parents and parents[pid] not in seen:
+        pid = parents[pid]
+        seen.add(pid)
+        yield pid
+
+
+def descendants(pid):
+    """{pid: start time} for everything below a process."""
+    table = process_table()
+    if table is None:
+        return {}
+    below = [p for p in table[0] if pid in ancestors(p, table[0])]
+    return (start_times(below) or {}) if below else {}
+
+
+def outside_builds(job=None):
+    """Watched processes as [(pid, name)], outermost only, leaving out the running job's
+    own tree. None if ps failed."""
+    table = process_table()
+    if table is None:
+        return None
+    parents, found = table
+    ours = {job["pid"], job.get("child_pid")} if job else set()
+    return sorted((pid, name) for pid, name in found.items()
+                  if pid not in ours and
+                  not any(a in ours or a in found for a in ancestors(pid, parents)))
+
+
+def enclosing_build():
+    """Name of a watched build this macq was started from, if any."""
+    table = process_table()
+    if table is None:
+        return None
+    return next((table[1][a] for a in ancestors(os.getpid(), table[0]) if a in table[1]), None)
+
+
+def cwd_of(pid):
+    try:
+        done = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    names = [line[1:] for line in done.stdout.splitlines() if line.startswith("n")]
+    return names[0] if names else None
+
+
+# ---------------------------------------------------------------- state
+
+@contextlib.contextmanager
+def locked_state():
+    """Exclusive access to the state: read, change, atomically replace."""
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    path = os.path.join(HOME, "state.json")
+    with open(os.path.join(HOME, "lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state, before = {"next_seq": 1, "jobs": [], "history": {}}, None
+        try:
+            with open(path) as f:
+                before = f.read()
+            state = json.loads(before)
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            os.replace(path, path + ".corrupt")
+            say("state file was unreadable; moved it to " + path + ".corrupt")
+            before = None
+        prune(state)
+        yield state
+        after = json.dumps(state, indent=1)
+        if after != before:
+            temp = "%s.%d.tmp" % (path, os.getpid())
+            with open(temp, "w") as f:
+                f.write(after)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, path)
+
+
+def prune(state):
+    """Drop jobs whose processes are gone. A running job lasts as long as its command does."""
+    jobs = state["jobs"]
+    if not jobs:
+        return
+    pids = {j["pid"] for j in jobs} | {j["child_pid"] for j in jobs if j.get("child_pid")}
+    alive = start_times(pids)
+    if alive is None:
+        return
+
+    def same(pid, started):
+        return pid in alive and alive[pid] == started
+
+    state["jobs"] = [j for j in jobs if same(j["pid"], j["pid_start"]) or
+                     (j.get("child_pid") and same(j["child_pid"], j.get("child_start")))]
+
+
+def waiting(state):
+    return sorted((j for j in state["jobs"] if j["status"] == "waiting"), key=lambda j: j["seq"])
+
+
+def running(state):
+    return next((j for j in state["jobs"] if j["status"] == "running"), None)
+
+
+# ---------------------------------------------------------------- git
+
+def git(cwd, *args):
+    try:
+        done = subprocess.run(["git", "--no-optional-locks", "-C", cwd] + list(args),
+                              capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def code_state(cwd):
+    """(commit, dirty), both None outside a repository."""
+    commit = git(cwd, "rev-parse", "HEAD")
+    changes = git(cwd, "status", "--porcelain")
+    return commit, None if changes is None else bool(changes)
+
+
+def describe_code(commit, dirty):
+    if not commit:
+        return "no commit"
+    return "%s %s" % (commit[:8], {True: "dirty", False: "clean", None: "state unknown"}[dirty])
+
+
+def project_and_key(cwd, argv):
+    """Project name shared by all worktrees of a repo, and the history key for this command."""
+    top = git(cwd, "rev-parse", "--show-toplevel")
+    common = git(cwd, "rev-parse", "--git-common-dir")
+    if common:
+        common = os.path.realpath(os.path.join(cwd, common))
+        root = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+    else:
+        root = cwd
+    project = os.path.basename(root) or "/"
+    if top:  # the same command from two worktrees is the same command
+        argv = [a.replace(top, ".") for a in argv]
+    return project, json.dumps([project, argv])
+
+
+# ---------------------------------------------------------------- estimates
+
+def expected(job_key, history):
+    durations = history.get(job_key)
+    return statistics.median(durations) if durations else None
+
+
+def record(history, key, seconds):
+    durations = history.pop(key, [])  # re-inserted last: the dict stays in order of use
+    durations.append(round(seconds, 2))
+    history[key] = durations[-KEEP_DURATIONS:]
+    while len(history) > MAX_COMMANDS:
+        del history[next(iter(history))]
+
+
+def pretty_span(seconds):
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm%02ds" % divmod(seconds, 60)
+    return "%dh%02dm" % divmod(seconds // 60, 60)
+
+
+def estimated_waits(state, outside):
+    """{job id: seconds until it starts, or None for unknown} for every waiting job."""
+    now = time.time()
+    wait = 0.0
+    current = running(state)
+    if outside is None or outside:
+        wait = None
+    elif current:
+        typical = expected(current["key"], state["history"])
+        elapsed = now - current["started_at"]
+        wait = typical - elapsed if typical is not None and typical > elapsed else None
+    waits = {}
+    for job in waiting(state):
+        waits[job["id"]] = wait
+        typical = expected(job["key"], state["history"])
+        wait = None if wait is None or typical is None else wait + typical
+    return waits
+
+
+def pretty_start(wait):
+    if wait is None:
+        return "unknown"
+    if wait < 1:
+        return "now"
+    at = time.strftime("%H:%M", time.localtime(time.time() + wait))
+    return "%s (in about %s)" % (at, pretty_span(wait))
+
+
+def command_line(argv):
+    text = " ".join(argv).replace("\n", " ")
+    return text if len(text) <= 100 else text[:97] + "..."
+
+
+# ---------------------------------------------------------------- status
+
+def status():
+    with locked_state() as state:
+        holder = running(state)
+    outside = outside_builds(holder)  # a full process scan: never while holding the lock
+    with locked_state() as state:
+        pass  # read again: the queue may have moved during the scan
+    now = time.time()
+    current = running(state)
+    if current:
+        owner = start_times({current["pid"]})
+        orphan = owner is not None and owner.get(current["pid"]) != current["pid_start"]
+        typical = expected(current["key"], state["history"])
+        print("Running: %s  %s  (%s)" % (current["project"], describe_code(
+            current.get("start_commit"), current.get("start_dirty")), current["cwd"]))
+        print("  %s" % command_line(current["argv"]))
+        print("  for %s, usually %s%s" % (
+            pretty_span(now - current["started_at"]),
+            "unknown" if typical is None else pretty_span(typical),
+            ", its owner is gone but the command is still running" if orphan else ""))
+    elif outside is None:
+        print("Running: unknown (could not list processes)")
+    elif outside:
+        print("Running: nothing from the queue")
+    else:
+        print("Running: nothing")
+    for pid, name in outside or []:
+        print("Outside the queue: %s (pid %d) in %s" % (name, pid, cwd_of(pid) or "unknown folder"))
+    queue = waiting(state)
+    print("Waiting: %d" % len(queue))
+    waits = estimated_waits(state, outside)
+    for place, job in enumerate(queue, 1):
+        print("  %d. %s  %s  expected start: %s" % (
+            place, job["project"], describe_code(job["commit"], job["dirty"]),
+            pretty_start(waits[job["id"]])))
+        print("     %s  (%s)" % (command_line(job["argv"]), job["cwd"]))
+    return 0
+
+
+# ---------------------------------------------------------------- run
+
+class Stopped(Exception):
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def install(handler):
+    """Handle the stop signals, except any the caller asked us to ignore (nohup, `&`)."""
+    for signum in FORWARD:
+        if signal.getsignal(signum) is not signal.SIG_IGN:
+            signal.signal(signum, handler)
+
+
+def stop_waiting(signum, _frame):
+    raise Stopped(signum)
+
+
+def replace_with(argv):
+    """Become the command. Returns an exit code only if that fails."""
+    for name in ("SIGPIPE", "SIGXFSZ"):  # Python ignores these; the command should not
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as error:
+        say("%s: %s" % (argv[0], error.strerror))
+        return 127 if isinstance(error, FileNotFoundError) else 126
+
+
+def run(argv):
+    token = os.environ.get("MACQ_JOB")
+    if token:  # macq inside a job that already holds the slot: waiting would deadlock
+        with locked_state() as state:
+            holder = running(state)
+        if holder and holder["id"] == token:
+            return replace_with(argv)
+    outer = enclosing_build()
+    if outer:  # queued jobs wait for that build, so queueing inside it could never finish
+        say("already inside a %s run started without macq; running now" % outer)
+        return replace_with(argv)
+
+    cwd = os.getcwd()
+    commit, dirty = code_state(cwd)
+    project, key = project_and_key(cwd, argv)
+    mine = start_times({os.getpid()})
+    if not mine:
+        say("cannot read the process list, so cannot join the queue")
+        return 1
+    job = {"id": uuid.uuid4().hex, "seq": None, "pid": os.getpid(), "pid_start": mine[os.getpid()],
+           "status": "waiting", "cwd": cwd, "project": project, "argv": argv, "key": key,
+           "commit": commit, "dirty": dirty, "joined_at": time.time()}
+    install(stop_waiting)
+    try:
+        with locked_state() as state:
+            # clock-based, so places keep rising even if the state file is lost
+            job["seq"] = max(state["next_seq"], time.time_ns() // 1000)
+            state["next_seq"] = job["seq"] + 1
+            state["jobs"].append(job)
+        say("joined the queue: %s, %s" % (project, describe_code(commit, dirty)))
+        child = wait_and_start(job)
+        if isinstance(child, int):
+            return child
+        return finish(job, child)
+    except Stopped as stopped:
+        say("stopped while waiting; left the queue")
+        return 128 + stopped.signum
+    finally:
+        with locked_state() as state:
+            state["jobs"] = [j for j in state["jobs"] if j["id"] != job["id"]]
+
+
+def restore(state, job):
+    """Put our record back if the state was reset under us."""
+    if all(j["id"] != job["id"] for j in state["jobs"]):
+        state["jobs"].append(dict(job))
+        state["next_seq"] = max(state["next_seq"], job["seq"] + 1)
+
+
+def wait_and_start(job):
+    """Wait for our turn, then start the command. Returns the Popen, or an exit code."""
+    said = None
+    while True:
+        with locked_state() as state:
+            restore(state, job)
+            queue = waiting(state)
+            place = [j["id"] for j in queue].index(job["id"]) + 1
+            my_turn = place == 1 and not running(state)
+        outside = outside_builds() if my_turn else None
+        if my_turn and outside == []:
+            child = start(job)
+            if child is not None:
+                return child
+            continue
+        if not my_turn:
+            note = "waiting, place %d" % place
+        elif outside is None:
+            note = "cannot list processes; not starting until I can"
+        else:
+            note = "next, waiting for a run outside the queue: " + ", ".join(
+                "%s (pid %d)" % (name, pid) for pid, name in outside)
+        if note != said:
+            if not my_turn:  # scan without the lock: every waiter does this on each handoff
+                with locked_state() as state:
+                    holder = running(state)
+                outside = outside_builds(holder)
+            with locked_state() as state:
+                wait = estimated_waits(state, outside).get(job["id"])
+            say("%s; expected start: %s" % (note, pretty_start(wait)))
+            said = note
+        # places further back check less often, to keep the lock and `ps` quiet
+        time.sleep(min(POLL * place, max(POLL, 5.0)))
+
+
+def start(job):
+    """Take the slot and launch. None if someone else got there; an exit code if it cannot launch."""
+    commit, dirty = code_state(job["cwd"])
+    if (commit, dirty) != (job["commit"], job["dirty"]):
+        say("CODE CHANGED while waiting: joined at commit %s, starting at commit %s" % (
+            describe_code(job["commit"], job["dirty"]), describe_code(commit, dirty)))
+    with locked_state() as state:
+        queue = waiting(state)
+        if running(state) or not queue or queue[0]["id"] != job["id"] or outside_builds() != []:
+            return None
+        entry = queue[0]
+        say("starting %s" % command_line(job["argv"]))
+        # a signal from here on belongs to the command, so hold it until there is one
+        held = []
+        install(lambda signum, _frame: held.append(signum))
+        try:
+            child = subprocess.Popen(job["argv"], env=dict(os.environ, MACQ_JOB=job["id"]))
+        except OSError as error:
+            say("%s: %s" % (job["argv"][0], error.strerror))
+            return 127 if isinstance(error, FileNotFoundError) else 126
+        child.held = held
+        started = start_times({child.pid}) or {}
+        entry.update(status="running", started_at=time.time(), start_commit=commit,
+                     start_dirty=dirty, child_pid=child.pid, child_start=started.get(child.pid))
+        job.update(entry)
+    return child
+
+
+def terminal_already_sent(signum):
+    """Ctrl-C reaches the whole foreground group by itself; do not deliver it twice."""
+    if signum != signal.SIGINT:
+        return False
+    try:
+        return os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def finish(job, child):
+    """Wait for our command, pass it our stop signals, and record how long it took."""
+    began = time.monotonic()
+    pending, got = list(child.held), []
+    install(lambda signum, _frame: pending.append(signum))
+    signalled = {}  # {pid: start time} of everything we asked to stop
+    checked = time.monotonic()
+    code = None
+    while True:
+        while pending:
+            signum = pending.pop(0)
+            got.append(signum)
+            tree = descendants(child.pid) if code is None else dict(signalled)
+            signalled.update(tree)
+            if not terminal_already_sent(signum):
+                for pid in tree:
+                    with contextlib.suppress(OSError):
+                        os.kill(pid, signum)
+                if code is None:
+                    with contextlib.suppress(OSError):
+                        child.send_signal(signum)
+        if code is None:
+            code = child.poll()
+        if code is not None:
+            # after a stop, the slot stays ours until the whole tree has gone
+            alive = start_times(signalled) if signalled else {}
+            if alive is not None and not any(alive.get(p) == t for p, t in signalled.items()):
+                break
+        if time.monotonic() - checked >= POLL * 5:
+            with locked_state() as state:
+                restore(state, job)
+            checked = time.monotonic()
+        time.sleep(min(POLL, 0.2))
+    seconds = time.monotonic() - began
+    if code == 0 and not got:
+        with locked_state() as state:
+            record(state["history"], job["key"], seconds)
+    if code < 0:
+        code = 128 - code
+    elif got and code == 0:
+        code = 128 + got[0]
+    say("finished, exit %d, ran %s" % (code, pretty_span(seconds)))
+    return code
+
+
+def main(args):
+    if args == ["status"]:
+        return status()
+    if len(args) > 2 and args[:2] == ["run", "--"]:
+        return run(args[2:])
+    if args in (["-h"], ["--help"], ["help"]):
+        print(__doc__)
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
