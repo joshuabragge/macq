@@ -209,6 +209,171 @@ class Ordering(Base):
             self.assertEqual(f.read().split(), ["0", "1", "2", "3"])
 
 
+class Reordering(Base):
+    def setUp(self):
+        super().setUp()
+        self.log = os.path.join(self.tmp, "log")
+
+    def waiting(self):
+        return sorted((j for j in self.state()["jobs"] if j["status"] == "waiting"),
+                      key=lambda j: j["seq"])
+
+    def names(self):
+        return [j["argv"][-1] for j in self.waiting()]
+
+    def id_of(self, name):
+        return next(j["id"] for j in self.waiting() if j["argv"][-1] == name)[:6]
+
+    def said(self, name):
+        with open(os.path.join(self.tmp, name + ".err")) as f:
+            return f.read()
+
+    def join(self, name, *flags):
+        """Queue a job that writes its name to the log, and wait until it is in."""
+        before = len(self.state()["jobs"])
+        with open(os.path.join(self.tmp, name + ".err"), "w") as err:
+            p = self.start(["run", *flags, "--", "sh", "-c", f"echo $0 >> '{self.log}'", name],
+                           stderr=err)
+        wait_for(lambda: len(self.state()["jobs"]) == before + 1, what="join " + name)
+        return p
+
+    def macq(self, *args):
+        return self.finish(self.start(list(args)))
+
+    def run_all(self, gate, jobs):
+        self.open_gate(gate)
+        for p in jobs:
+            self.assertEqual(self.finish(p)[0], 0)
+        with open(self.log) as f:
+            return f.read().split()
+
+    def test_run_next_goes_ahead_of_the_waiting_but_not_the_running_job(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join("a"), self.join("b"), self.join("quick", "--next")]
+        jobs.append(self.join("c"))  # a plain join is still at the back
+        self.assertEqual(self.names(), ["quick", "a", "b", "c"])
+        self.assertIsNone(holder.poll(), "the running job was disturbed")
+        self.assertEqual(len(self.running()), 1)
+        self.assertEqual(self.run_all(gate, jobs), ["quick", "a", "b", "c"])
+
+    def test_run_next_on_an_empty_queue_just_runs(self):
+        rc, out, err = self.macq("run", "--next", "--", "echo", "hi")
+        self.assertEqual((rc, out.strip()), (0, "hi"), err)
+
+    def test_next_moves_a_waiting_job_to_the_front(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join(n) for n in "abc"]
+        rc, out, err = self.macq("next", self.id_of("c"))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("now at place 1", out)
+        self.assertEqual(self.run_all(gate, jobs), ["c", "a", "b"])
+
+    def test_move_puts_a_job_at_a_place_and_keeps_the_others_in_order(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join(n) for n in "abcd"]
+        self.assertEqual(self.macq("move", self.id_of("a"), "3")[0], 0)
+        self.assertEqual(self.names(), ["b", "c", "a", "d"])
+        rc, out, _ = self.macq("move", self.id_of("b"), "99")  # past the end: last
+        self.assertEqual(rc, 0)
+        self.assertIn("now at place 4", out)
+        self.assertEqual(self.run_all(gate, jobs), ["c", "a", "d", "b"])
+
+    def test_the_running_job_cannot_be_moved(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join("a")]
+        rc, _, err = self.macq("next", self.running()[0]["id"][:6])
+        self.assertEqual(rc, 1)
+        self.assertIn("running", err)
+        self.run_all(gate, jobs)
+
+    def test_bad_reorder_requests_change_nothing(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join("a"), self.join("b")]
+        for args, code in ((["next", "zzzzzz"], 1), (["next", "2"], 1),
+                           (["move", self.id_of("b"), "0"], 2),
+                           (["move", self.id_of("b"), "first"], 2),
+                           (["next"], 2), (["move", self.id_of("b")], 2)):
+            self.assertEqual(self.macq(*args)[0], code, args)
+        self.assertEqual(self.names(), ["a", "b"])
+        self.run_all(gate, jobs)
+
+    def test_status_shows_ids_order_and_which_job_was_moved(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join("a"), self.join("b")]
+        ids = {n: self.id_of(n) for n in "ab"}
+        self.macq("next", ids["b"])
+        lines = [line for line in self.status().splitlines() if re.match(r"  \d+\. ", line)]
+        self.assertTrue(lines[0].startswith("  1. [%s]" % ids["b"]), lines)
+        self.assertIn("(moved)", lines[0])
+        self.assertTrue(lines[1].startswith("  2. [%s]" % ids["a"]), lines)
+        self.assertNotIn("(moved)", lines[1])
+        self.run_all(gate, jobs)
+
+    def test_bumped_job_says_its_new_place(self):
+        gate, holder = self.hold_slot()
+        a = self.join("a")
+        wait_for(lambda: "waiting, place 1" in self.said("a"), what="place 1")
+        quick = self.join("quick", "--next")
+        wait_for(lambda: "waiting, place 2" in self.said("a"), what="place 2")
+        self.run_all(gate, [a, quick])
+
+    def test_new_order_survives_a_job_being_put_back(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join(n) for n in "abc"]
+        self.macq("next", self.id_of("c"))
+        for place, name in enumerate("cab", 1):
+            wait_for(lambda: "place %d;" % place in self.said(name), what="new place of " + name)
+        # lose the waiting records but not the running one, so none can start early
+        m = load_module()
+        m.HOME = self.home
+        with m.locked_state() as state:
+            state["jobs"] = [j for j in state["jobs"] if j["status"] == "running"]
+        wait_for(lambda: len(self.state()["jobs"]) == 4, what="all restored")
+        self.assertEqual(self.names(), ["c", "a", "b"])
+        self.assertEqual(self.run_all(gate, jobs), ["c", "a", "b"])
+
+    def test_reorder_works_when_two_jobs_hold_the_same_number(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join(n) for n in "ab"]
+        m = load_module()
+        m.HOME = self.home
+        with m.locked_state() as state:  # what two waiters putting themselves back can leave
+            first, second = m.waiting(state)
+            second["seq"] = first["seq"]
+        self.assertEqual(self.macq("next", self.id_of("b"))[0], 0)
+        self.assertEqual(self.names(), ["b", "a"])
+        self.assertEqual(len({j["seq"] for j in self.waiting()}), 2)
+        self.assertEqual(self.run_all(gate, jobs), ["b", "a"])
+
+    def test_a_huge_place_means_last(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join(n) for n in "ab"]
+        rc, out, err = self.macq("move", self.id_of("a"), "9" * 30)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("now at place 2", out)
+        self.assertEqual(self.run_all(gate, jobs), ["b", "a"])
+
+    def test_a_job_that_did_not_change_place_is_not_marked_moved(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join("a", "--next")]
+        self.assertEqual(self.macq("next", self.id_of("a"))[0], 0)
+        self.assertNotIn("(moved)", self.status())
+        self.run_all(gate, jobs)
+
+    def test_concurrent_reorders_lose_nothing(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join(str(i)) for i in range(5)]
+        ids = [self.id_of(str(i)) for i in range(5)]
+        places = [j["seq"] for j in self.waiting()]
+        moves = [self.start(["move", ids[i % 5], str(i % 3 + 1)]) for i in range(15)]
+        for p in moves:
+            self.assertEqual(self.finish(p)[0], 0)
+        self.assertEqual([j["seq"] for j in self.waiting()], places)  # same places, reshuffled
+        order = self.names()
+        self.assertEqual(sorted(order), list("01234"))
+        self.assertEqual(self.run_all(gate, jobs), order)
+
+
 class DeadOwners(Base):
     def test_killed_waiter_is_removed(self):
         gate, holder = self.hold_slot()

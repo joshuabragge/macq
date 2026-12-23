@@ -4,6 +4,12 @@
 usage:
   macq run -- <command> [args...]   join the queue, wait, run it here, return its exit code
   macq status                       what is running, who is waiting, expected starts
+  macq run --next -- <command>      join at the front of the waiting jobs
+  macq next <id>                    move a waiting job to the front
+  macq move <id> <place>            move a waiting job to a place (1 is next)
+
+Get in line by default. --next, next and move are for the owner of the Mac:
+coding agents use them only when that person asks.
 
 Waiting can outlast a session's command time limit. Start it detached and check back:
 
@@ -13,7 +19,8 @@ Waiting can outlast a session's command time limit. Start it detached and check 
   tail "$LOG"          # "macq: finished, exit N" is the last line when done
 
 Notes:
-  * One job at a time, first come first served. Run from your own git worktree.
+  * One job at a time, first come first served unless reordered. Run from your own git worktree.
+  * <id> is the code in [brackets] in "macq status"; 4 or more characters of it will do.
   * Nothing already running is ever stopped. A job also waits for any xcodebuild,
     swift test or ci-local.sh that was started without macq.
   * If the commit or clean/dirty state changes while you wait, the output says
@@ -42,6 +49,7 @@ DEFAULT_WATCH = ("xcodebuild", "swift-test", "ci-local.sh")
 KEEP_DURATIONS = 10
 MAX_COMMANDS = 200
 SHELLS = ("sh", "bash", "zsh", "dash")
+SHOWN_ID, SHORTEST_ID = 6, 4  # long enough that an id is never mistaken for a place
 FORWARD = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 HOME = os.path.expanduser(os.environ.get("MACQ_HOME") or "~/.macq")
@@ -256,6 +264,48 @@ def running(state):
     return next((j for j in state["jobs"] if j["status"] == "running"), None)
 
 
+# ---------------------------------------------------------------- order
+
+def move_to(state, job, place):
+    """Put a waiting job at a 1-based place (past the end means last) and return where it is.
+    The waiting jobs swap their seq numbers among themselves, so later joins still go last."""
+    queue = waiting(state)
+    seqs = [j["seq"] for j in queue]
+    was = queue.index(job)
+    queue.remove(job)
+    queue.insert(min(place - 1, len(queue)), job)
+    for i in range(1, len(seqs)):  # jobs put back after a state reset can share a number
+        seqs[i] = max(seqs[i], seqs[i - 1] + 1)
+    for seq, other in zip(seqs, queue):
+        other["seq"] = seq
+    state["next_seq"] = max(state["next_seq"], seqs[-1] + 1)
+    now_at = queue.index(job)
+    if now_at != was:
+        job["moved"] = True
+    return now_at + 1
+
+
+def reorder(wanted, place):
+    if len(wanted) < SHORTEST_ID:
+        say("%s is too short; use the id in [brackets] in macq status" % wanted)
+        return 1
+    with locked_state() as state:
+        hits = [j for j in state["jobs"] if j["id"].startswith(wanted)]
+        if len(hits) != 1:
+            say("%s job has the id %s; see macq status" % ("more than one" if hits else "no", wanted))
+            return 1
+        job = hits[0]
+        if job["status"] == "running":
+            say("%s is already running; a running job is never moved or stopped" % wanted)
+            return 1
+        got = move_to(state, job, place)
+        moved = "[%s] %s: now at place %d of %d  %s" % (
+            job["id"][:SHOWN_ID], job["project"], got, len(waiting(state)),
+            command_line(job["argv"]))
+    print(moved)  # once it is saved, and without holding the lock
+    return 0
+
+
 # ---------------------------------------------------------------- git
 
 def git(cwd, *args):
@@ -385,9 +435,9 @@ def status():
     print("Waiting: %d" % len(queue))
     waits = estimated_waits(state, outside)
     for place, job in enumerate(queue, 1):
-        print("  %d. %s  %s  expected start: %s" % (
-            place, job["project"], describe_code(job["commit"], job["dirty"]),
-            pretty_start(waits[job["id"]])))
+        print("  %d. [%s] %s  %s  expected start: %s%s" % (
+            place, job["id"][:SHOWN_ID], job["project"], describe_code(job["commit"], job["dirty"]),
+            pretty_start(waits[job["id"]]), "  (moved)" if job.get("moved") else ""))
         print("     %s  (%s)" % (command_line(job["argv"]), job["cwd"]))
     return 0
 
@@ -421,7 +471,7 @@ def replace_with(argv):
         return 127 if isinstance(error, FileNotFoundError) else 126
 
 
-def run(argv):
+def run(argv, ahead=False):
     token = os.environ.get("MACQ_JOB")
     if token:  # macq inside a job that already holds the slot: waiting would deadlock
         with locked_state() as state:
@@ -450,7 +500,10 @@ def run(argv):
             job["seq"] = max(state["next_seq"], time.time_ns() // 1000)
             state["next_seq"] = job["seq"] + 1
             state["jobs"].append(job)
-        say("joined the queue: %s, %s" % (project, describe_code(commit, dirty)))
+            if ahead:
+                move_to(state, job, 1)
+        say("joined the queue%s: %s, %s" % (
+            " at the front" if ahead else "", project, describe_code(commit, dirty)))
         child = wait_and_start(job)
         if isinstance(child, int):
             return child
@@ -478,6 +531,7 @@ def wait_and_start(job):
             restore(state, job)
             queue = waiting(state)
             place = [j["id"] for j in queue].index(job["id"]) + 1
+            job.update(queue[place - 1])  # someone may have moved us
             my_turn = place == 1 and not running(state)
         outside = outside_builds() if my_turn else None
         if my_turn and outside == []:
@@ -508,14 +562,14 @@ def wait_and_start(job):
 def start(job):
     """Take the slot and launch. None if someone else got there; an exit code if it cannot launch."""
     commit, dirty = code_state(job["cwd"])
-    if (commit, dirty) != (job["commit"], job["dirty"]):
-        say("CODE CHANGED while waiting: joined at commit %s, starting at commit %s" % (
-            describe_code(job["commit"], job["dirty"]), describe_code(commit, dirty)))
     with locked_state() as state:
         queue = waiting(state)
         if running(state) or not queue or queue[0]["id"] != job["id"] or outside_builds() != []:
             return None
         entry = queue[0]
+        if (commit, dirty) != (job["commit"], job["dirty"]):
+            say("CODE CHANGED while waiting: joined at commit %s, starting at commit %s" % (
+                describe_code(job["commit"], job["dirty"]), describe_code(commit, dirty)))
         say("starting %s" % command_line(job["argv"]))
         # a signal from here on belongs to the command, so hold it until there is one
         held = []
@@ -593,6 +647,12 @@ def main(args):
         return status()
     if len(args) > 2 and args[:2] == ["run", "--"]:
         return run(args[2:])
+    if len(args) > 3 and args[:3] == ["run", "--next", "--"]:
+        return run(args[3:], ahead=True)
+    if len(args) == 2 and args[0] == "next":
+        return reorder(args[1], 1)
+    if len(args) == 3 and args[0] == "move" and args[2].isdecimal() and int(args[2]) > 0:
+        return reorder(args[1], int(args[2]))
     if args in (["-h"], ["--help"], ["help"]):
         print(__doc__)
         return 0

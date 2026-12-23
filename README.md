@@ -19,7 +19,7 @@ Running: MyApp  1a2b3c4d clean  (/path/to/MyApp)
   swift test
   for 9s, usually 27s
 Waiting: 1
-  1. OtherApp  5e6f7a8b dirty  expected start: 14:05 (in about 18s)
+  1. [9f3a1c] OtherApp  5e6f7a8b dirty  expected start: 14:05 (in about 18s)
      xcodebuild test -scheme OtherApp  (/path/to/OtherApp)
 ```
 
@@ -39,6 +39,9 @@ install -m 755 macq/macq ~/.local/bin/macq   # ~/.local/bin must be on your PATH
 ```sh
 macq run -- <command> [args...]   # wait your turn, run here, return its exit code
 macq status                       # running job, queue, expected starts
+macq run --next -- <command>      # join at the front of the waiting jobs
+macq next <id>                    # move a waiting job to the front
+macq move <id> <place>            # move a waiting job to a place (1 is next)
 macq --help
 ```
 
@@ -51,9 +54,30 @@ macq status
 tail "$LOG"     # the last line is "macq: finished, exit N" when done
 ```
 
+## Jumping the queue
+
+Jobs get in line by default. When something quick has to go next, or
+priorities change:
+
+```console
+$ macq run --next -- swift test      # join at the front
+
+$ macq next 9f3a1c                   # move a waiting job to the front
+[9f3a1c] OtherApp: now at place 1 of 3  xcodebuild test -scheme OtherApp
+
+$ macq move 9f3a1c 3                 # or to any place
+```
+
+The id is the code in brackets in `macq status`, and jobs that were moved are
+marked `(moved)`. The running job is never moved or stopped: the front of the
+queue means next, not now.
+
+macq cannot tell who is typing, so this is a rule you give your agents rather
+than a lock: they get in line unless you ask them to reorder.
+
 ## How it behaves
 
-- One job at a time, first come first served, for one user account.
+- One job at a time, first come first served unless reordered, for one user account.
 - Nothing already running is stopped. A job also waits for any `xcodebuild`,
   `swift test` or `ci-local.sh` (a conventional name for a local CI script)
   that was started without macq. It cannot hold back one that starts while a
@@ -85,8 +109,9 @@ secrets in command arguments.
 ## Tell your coding agent
 
 > Run every xcodebuild and swift test as `macq run -- <command>`. Start long
-> waits detached with a log and check `macq status`. Never stop another
-> session's run.
+> waits detached with a log and check `macq status`. Get in line: use
+> `--next`, `macq next` or `macq move` only when I ask you to. Never stop
+> another session's run.
 
 ## Test
 
