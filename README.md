@@ -8,7 +8,7 @@ Put `macq run --` in front of each command and they take turns.
 
 ```console
 $ macq run -- swift test
-macq: joined the queue: MyApp, 1a2b3c4d clean
+macq: joined the queue: MyApp, 1a2b3c4d clean [2b7e10]
 macq: next, waiting for a run outside the queue: xcodebuild (pid 4242); expected start: unknown
 macq: starting swift test
 ...
@@ -17,10 +17,12 @@ macq: finished, exit 0, ran 27s
 $ macq status
 Running: MyApp  1a2b3c4d clean  (/path/to/MyApp)
   swift test
-  for 9s, usually 27s
+  for 9s, usually 27s, limit 2h00m
 Waiting: 1
   1. [9f3a1c] OtherApp  5e6f7a8b dirty  expected start: 14:05 (in about 18s)
      xcodebuild test -scheme OtherApp  (/path/to/OtherApp)
+Recent:
+  13:48  passed, 27s  MyApp  swift test
 ```
 
 ## Install
@@ -38,10 +40,13 @@ install -m 755 macq/macq ~/.local/bin/macq   # ~/.local/bin must be on your PATH
 
 ```sh
 macq run -- <command> [args...]   # wait your turn, run here, return its exit code
-macq status                       # running job, queue, expected starts
+macq status                       # running job, queue, expected starts, recent results
+macq status --json                # the same as data
 macq run --next -- <command>      # join at the front of the waiting jobs
 macq next <id>                    # move a waiting job to the front
 macq move <id> <place>            # move a waiting job to a place (1 is next)
+macq cancel <id>                  # drop a waiting job
+macq run --limit 3h -- <command>  # allow this one longer than the 2h default
 macq --help
 ```
 
@@ -69,16 +74,68 @@ $ macq move 9f3a1c 3                 # or to any place
 ```
 
 The id is the code in brackets in `macq status`, and jobs that were moved are
-marked `(moved)`. The running job is never moved or stopped: the front of the
+marked `(moved)`. Reordering never touches the running job: the front of the
 queue means next, not now.
 
 macq cannot tell who is typing, so this is a rule you give your agents rather
 than a lock: they get in line unless you ask them to reorder.
 
+## Cancelling a waiting job
+
+```console
+$ macq cancel 9f3a1c
+[9f3a1c] OtherApp: cancelled  xcodebuild test -scheme OtherApp
+```
+
+The job's own `macq run` notices within a few seconds, ends with
+`macq: finished, exit 125, cancelled before it ran`, and its command never
+starts. The id is in `macq status` and in the job's `joined the queue` line.
+A running job cannot be cancelled.
+
+## Time limit
+
+So that a hung job cannot block everyone behind it, **macq stops a job that runs
+longer than its limit: 2 hours unless you say otherwise**, counted from when the
+command starts, not including the wait or time the Mac is asleep.
+
+```sh
+macq run --limit 3h -- <command>    # 45s, 30m, 2h, 1h30m
+macq run --limit none -- <command>  # no limit
+MACQ_LIMIT=45m                      # a different default for this session
+```
+
+At the limit the command and everything it started get `TERM`, and `KILL` 30
+seconds later if they are still there. `macq run` then exits 124 and the next
+job starts. If the job's own `macq` has died and left the command running, the
+next job in line stops it at the limit. A process macq is not allowed to signal
+(one started with `sudo`) keeps the slot until it ends by itself.
+
+This is the only time macq stops a running job, and it only stops jobs it
+started. The limit does not apply to builds started without macq, or to a
+`macq run` nested inside one of those or inside another job.
+
+## Status as data
+
+`macq status --json` prints one object, for dashboards and scripts:
+
+| Field | Contents |
+|---|---|
+| `version` | `1` |
+| `generated_at` | Unix time |
+| `running` | the running job or `null`: `id`, `project`, `argv`, `cwd`, `commit`, `dirty`, `joined_at`, `started_at`, `running_seconds`, `usual_seconds`, `limit_seconds`, `owner_gone` |
+| `waiting` | in order: `place`, `id`, `project`, `argv`, `cwd`, `commit`, `dirty`, `joined_at`, `moved`, `starts_in_seconds`, `limit_seconds` |
+| `outside` | builds started without macq: `pid`, `name`, `cwd`. `null` if processes could not be listed |
+| `recent` | up to 50 results, newest first: `id`, `project`, `argv`, `cwd`, `commit`, `dirty`, `joined_at`, `started_at`, `ended_at`, `waited_seconds`, `ran_seconds`, `exit`, `outcome` |
+
+Unknown values are `null`. `outcome` is `passed`, `failed`, `timed_out`,
+`cancelled`, `stopped` (its `macq run` was signalled) or `lost` (it vanished
+without saying how it ended). `macq status` lists the last five.
+
 ## How it behaves
 
 - One job at a time, first come first served unless reordered, for one user account.
-- Nothing already running is stopped. A job also waits for any `xcodebuild`,
+- A running job is stopped only at its time limit (or when you kill its own
+  `macq run`). A job also waits for any `xcodebuild`,
   `swift test` or `ci-local.sh` (a conventional name for a local CI script)
   that was started without macq. It cannot hold back one that starts while a
   queued job is already running.
@@ -93,7 +150,9 @@ than a lock: they get in line unless you ask them to reorder.
   in the same project, otherwise `unknown`.
 - `kill <macq pid>` stops your command and everything it started. In a
   foreground terminal use Ctrl-C or plain `kill`, not `kill -INT`.
-- A hung build blocks the queue. `macq status` shows what is being waited on.
+- A hung job blocks the queue until its time limit. A hung build started without
+  macq blocks it until you deal with it; `macq status` shows what is being
+  waited on.
 
 ## Settings
 
@@ -102,6 +161,8 @@ than a lock: they get in line unless you ask them to reorder.
 | `MACQ_HOME` | `~/.macq` | Where the queue state lives. Everyone sharing a queue needs the same value. |
 | `MACQ_WATCH` | `xcodebuild,swift-test,ci-local.sh` | Outside processes to wait for. Replaces the default list; names ending in `.sh` match shell scripts. |
 | `MACQ_POLL` | `1.0` | Seconds between checks. |
+| `MACQ_LIMIT` | `2h` | Time limit for jobs that do not pass `--limit`; `none` turns it off. |
+| `MACQ_GRACE` | `30` | Seconds between `TERM` and `KILL` at the limit. |
 
 The state file records each job's command line and folder, so do not put
 secrets in command arguments.
@@ -110,8 +171,9 @@ secrets in command arguments.
 
 > Run every xcodebuild and swift test as `macq run -- <command>`. Start long
 > waits detached with a log and check `macq status`. Get in line: use
-> `--next`, `macq next` or `macq move` only when I ask you to. Never stop
-> another session's run.
+> `--next`, `macq next` or `macq move` only when I ask you to. `macq cancel`
+> only jobs you queued yourself, unless I ask. A job is stopped after 2 hours;
+> pass `--limit` if one really needs longer. Never stop another session's run.
 
 ## Test
 

@@ -3,6 +3,7 @@
 Every test uses its own MACQ_HOME and watches a made-up process name, so the
 real queue and real builds on the machine are neither touched nor waited for.
 """
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -228,12 +229,12 @@ class Reordering(Base):
         with open(os.path.join(self.tmp, name + ".err")) as f:
             return f.read()
 
-    def join(self, name, *flags):
+    def join(self, name, *flags, env=None):
         """Queue a job that writes its name to the log, and wait until it is in."""
         before = len(self.state()["jobs"])
         with open(os.path.join(self.tmp, name + ".err"), "w") as err:
             p = self.start(["run", *flags, "--", "sh", "-c", f"echo $0 >> '{self.log}'", name],
-                           stderr=err)
+                           stderr=err, env=env)
         wait_for(lambda: len(self.state()["jobs"]) == before + 1, what="join " + name)
         return p
 
@@ -372,6 +373,386 @@ class Reordering(Base):
         order = self.names()
         self.assertEqual(sorted(order), list("01234"))
         self.assertEqual(self.run_all(gate, jobs), order)
+
+
+class Cancelling(Reordering):
+    def test_cancel_drops_a_waiting_job_and_the_rest_run_in_order(self):
+        gate, holder = self.hold_slot()
+        a, b, c = [self.join(n) for n in "abc"]
+        rc, out, err = self.macq("cancel", self.id_of("a"))  # the job that was next
+        self.assertEqual(rc, 0, err)
+        self.assertIn("cancelled", out)
+        self.assertEqual(self.finish(a)[0], 125)  # without waiting for the running job
+        self.assertEqual(self.said("a").splitlines()[-1],
+                         "macq: finished, exit 125, cancelled before it ran")
+        self.assertIsNone(holder.poll(), "the running job was disturbed")
+        self.assertEqual(self.names(), ["b", "c"])
+        self.assertEqual(self.run_all(gate, [b, c]), ["b", "c"])
+
+    def test_the_running_job_cannot_be_cancelled(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join("a")]
+        rc, _, err = self.macq("cancel", self.running()[0]["id"][:6])
+        self.assertEqual(rc, 1)
+        self.assertIn("running", err)
+        self.assertEqual(len(self.running()), 1)
+        self.run_all(gate, jobs)
+        self.assertEqual(self.finish(holder)[0], 0)
+
+    def test_bad_cancel_requests_change_nothing(self):
+        gate, holder = self.hold_slot()
+        jobs = [self.join("a")]
+        for args, code in ((["cancel", "zzzzzz"], 1), (["cancel", "ab"], 1), (["cancel"], 2)):
+            self.assertEqual(self.macq(*args)[0], code, args)
+        self.assertEqual(self.names(), ["a"])
+        self.run_all(gate, jobs)
+
+    def test_a_cancelled_job_cannot_be_moved_or_cancelled_again(self):
+        gate, holder = self.hold_slot()
+        # it looks only every 3s, so its record is still there, marked cancelled
+        a = self.join("a", env=dict(self.env, MACQ_POLL="3"))
+        job_id = self.id_of("a")
+        self.assertEqual(self.macq("cancel", job_id)[0], 0)
+        for args in (["cancel", job_id], ["next", job_id]):
+            rc, _, err = self.macq(*args)
+            self.assertEqual(rc, 1, args)
+            self.assertIn("no job", err)
+        self.assertIn("Waiting: 0", self.status())
+        self.assertEqual(self.finish(a)[0], 125)
+        self.open_gate(gate)
+
+    def test_joining_says_the_id_to_cancel_with(self):
+        gate, holder = self.hold_slot()
+        a = self.join("a")
+        wait_for(lambda: "[%s]" % self.id_of("a") in self.said("a"), what="id in the join line")
+        self.run_all(gate, [a])
+
+
+class Limits(Base):
+    def setUp(self):
+        super().setUp()
+        self.env["MACQ_GRACE"] = "0.5"
+        self.env.pop("MACQ_LIMIT", None)
+
+    def forever(self, prefix=""):
+        """A job body that hangs (ending only if the test's folder goes)."""
+        return ["sh", "-c", f"{prefix}while [ -d '{self.tmp}' ]; do sleep 0.02; done"]
+
+    def limited(self, limit, *cmd):
+        return self.start(["run", "--limit", limit, "--"] + list(cmd))
+
+
+class TimeLimit(Limits):
+    def test_hung_job_is_stopped_and_the_next_one_runs(self):
+        hung = self.limited("1s", *self.forever())
+        wait_for(self.running, what="running")
+        after = self.run_job("echo", "after")
+        rc, _, err = self.finish(hung)
+        self.assertEqual(rc, 124, err)
+        self.assertIn("time limit of 1s", err)
+        self.assertTrue(err.splitlines()[-1].startswith("macq: finished, exit 124"), err)
+        rc, out, err = self.finish(after)
+        self.assertEqual((rc, out.strip()), (0, "after"), err)
+        self.assertEqual(len(self.state()["history"]), 1)  # only the good run
+
+    def test_a_job_that_ignores_term_is_killed_with_its_children(self):
+        pids = os.path.join(self.tmp, "pids")
+        inner = f"trap '' TERM; echo $$ >> {pids}; while [ -d {self.tmp} ]; do sleep 0.02; done"
+        rc, _, err = self.finish(self.limited(
+            "1s", "sh", "-c", f"trap '' TERM; sh -c \"{inner}\"; true"), timeout=20)
+        self.assertEqual(rc, 124, err)
+        with open(pids) as f:
+            child = int(f.read())
+        with self.assertRaises(ProcessLookupError):
+            wait_for(lambda: os.kill(child, 0), timeout=5, what="grandchild gone")
+
+    def test_a_command_that_exits_0_when_stopped_still_counts_as_timed_out(self):
+        rc, _, err = self.finish(self.limited("1s", *self.forever("trap 'exit 0' TERM; ")))
+        self.assertEqual(rc, 124, err)
+        self.assertEqual(self.state()["history"], {})
+
+    def test_the_limit_comes_from_the_environment_when_no_flag_is_given(self):
+        self.env["MACQ_LIMIT"] = "1s"
+        rc, _, err = self.finish(self.run_job(*self.forever()), timeout=20)
+        self.assertEqual(rc, 124, err)
+
+    def test_limit_none_overrides_the_environment(self):
+        self.env["MACQ_LIMIT"] = "1s"
+        rc, _, err = self.finish(self.limited("none", "sleep", "1.5"))
+        self.assertEqual(rc, 0, err)
+
+    def test_the_default_limit_is_two_hours(self):
+        gate, holder = self.hold_slot()
+        self.assertEqual(self.running()[0]["limit"], 7200)
+        self.assertIn("limit 2h00m", self.status())
+        self.open_gate(gate)
+
+    def test_time_spent_waiting_does_not_count(self):
+        gate, holder = self.hold_slot()
+        p = self.limited("2s", "true")
+        time.sleep(2.5)
+        self.open_gate(gate)
+        self.assertEqual(self.finish(p)[0], 0)
+
+    def test_limit_and_next_go_in_either_order(self):
+        for flags in (["--next", "--limit", "1h30m"], ["--limit", "90m", "--next"]):
+            rc, out, err = self.finish(self.start(["run", *flags, "--", "echo", "hi"]))
+            self.assertEqual((rc, out.strip()), (0, "hi"), err)
+        m = load_module()
+        self.assertEqual([m.parse_limit(t) for t in ("45s", "30m", "2h", "1h30m", "none")],
+                         [45, 1800, 7200, 5400, 0])
+
+    def test_bad_limits_run_nothing(self):
+        for flags in (["--limit", "5"], ["--limit", "0m"], ["--limit", "soon"], ["--limit"],
+                      ["--bogus"]):
+            rc, out, _ = self.finish(self.start(["run", *flags, "--", "echo", "hi"]))
+            self.assertEqual((rc, out), (2, ""), flags)
+        self.env["MACQ_LIMIT"] = "soon"
+        rc, out, err = self.finish(self.run_job("echo", "hi"))
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("MACQ_LIMIT", err)
+
+    def test_orphaned_hung_job_is_stopped_by_the_next_in_line(self):
+        holder = self.start(["run", "--limit", "1s", "--"] + self.forever(),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(lambda: self.running() and self.running()[0].get("child_pid"), what="child")
+        job = self.running()[0]
+        holder.kill()  # macq only; its command hangs on with nobody to time it
+        holder.wait()
+        rc, _, err = self.finish(self.run_job("true"), timeout=20)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("time limit", err)
+        recent = {j["id"]: j["outcome"] for j in self.state()["recent"]}
+        self.assertEqual(recent[job["id"]], "timed_out")
+
+
+class TimeLimitEdges(Limits):
+    def gone(self, pid_file):
+        with open(pid_file) as f:
+            pid = int(f.read().split()[-1])
+        with self.assertRaises(ProcessLookupError):
+            wait_for(lambda: os.kill(pid, 0), timeout=3, what="process %d gone" % pid)
+
+    def orphan(self, limit, *cmd):
+        """A running job whose own macq has been killed."""
+        holder = self.start(["run", "--limit", limit, "--"] + list(cmd),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(lambda: self.running() and self.running()[0].get("child_pid"), what="child")
+        job = self.running()[0]
+        holder.kill()
+        holder.wait()
+        return job
+
+    def stubborn_grandchild(self, on_term=":"):
+        """A command whose wrapper leaves on TERM while the shell under it carries on."""
+        script = os.path.join(self.tmp, "inner.sh")
+        with open(script, "w") as f:
+            f.write(f"trap '{on_term}' TERM\necho $$ > '{self.tmp}/inner'\n"
+                    f"while [ -d '{self.tmp}' ]; do sleep 0.02; done\n")
+        return ["sh", "-c", f"sh '{script}'; true"]
+
+    def test_a_process_started_while_stopping_is_stopped_too(self):
+        late = os.path.join(self.tmp, "late")
+        start_one = (f'sh -c "trap \\"\\" TERM; while [ -d {self.tmp} ]; do sleep 0.02; done" & '
+                     f'echo $! > {late}')
+        rc, _, err = self.finish(self.limited("1s", *self.stubborn_grandchild(start_one)),
+                                 timeout=20)
+        self.assertEqual(rc, 124, err)
+        self.gone(late)
+
+    def test_an_orphan_holds_the_slot_until_its_whole_tree_has_gone(self):
+        self.orphan("1s", *self.stubborn_grandchild())
+        inner = os.path.join(self.tmp, "inner")
+        rc, out, err = self.finish(self.run_job(
+            "sh", "-c",
+            f"ps -o stat= -p $(cat '{inner}') | grep -qv '^Z' && echo overlap; true"), timeout=20)
+        self.assertEqual(rc, 0, err)
+        self.gone(inner)
+        self.assertNotIn("overlap", out)
+
+    def test_a_waiter_stopping_an_orphan_can_still_be_cancelled(self):
+        self.orphan("1s", *self.forever("trap '' TERM; "))
+        self.env["MACQ_GRACE"] = "30"
+        time.sleep(1.2)
+        p = self.run_job("true")
+        wait_for(lambda: self.running() and self.running()[0].get("timed_out"), what="stopping")
+        job_id = next(j["id"] for j in self.state()["jobs"] if j["status"] == "waiting")
+        self.assertEqual(self.finish(self.start(["cancel", job_id[:6]]))[0], 0)
+        self.assertEqual(self.finish(p, timeout=8)[0], 125)
+
+    def test_an_orphan_stopped_at_the_limit_is_not_shown_as_never_run(self):
+        self.orphan("1s", *self.forever())
+        self.assertEqual(self.finish(self.run_job("true"), timeout=20)[0], 0)
+        line = [x for x in self.status().splitlines() if "timed out" in x][0]
+        self.assertNotIn("did not run", line)
+
+    def test_time_asleep_does_not_count_against_an_orphan(self):
+        self.orphan("1h", *self.forever())
+        m = load_module()
+        m.HOME = self.home
+        with m.locked_state() as state:  # as after a long sleep: the wall clock ran on
+            m.running(state)["started_at"] -= 10000
+        p = self.run_job("true")
+        time.sleep(1.0)
+        self.assertIsNone(p.poll(), "stopped a job that had hardly run")
+        self.assertFalse(self.running()[0].get("timed_out"))
+
+    def in_process(self, limit):
+        """The module, set up to run finish() in this process."""
+        m = load_module()
+        m.HOME, m.GRACE, m.POLL = self.home, 0.3, 0.05
+        for signum in m.FORWARD:
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        job = {"id": "j", "seq": 1, "pid": os.getpid(), "pid_start": "x", "status": "running",
+               "project": "p", "argv": ["x"], "key": "k", "cwd": "/", "commit": None,
+               "dirty": None, "joined_at": time.time(), "started_at": time.time(), "limit": limit}
+        return m, job
+
+    def test_a_failed_process_listing_at_the_limit_is_tried_again(self):
+        m, job = self.in_process(1)
+        child = subprocess.Popen(self.stubborn_grandchild())
+        child.held = []
+        self.procs.append(child)
+        real, failures = m.process_table, [None, None, None]
+        m.process_table = lambda: failures.pop() if failures else real()
+        self.assertEqual(m.finish(job, child), 124)
+        self.assertEqual(failures, [])
+        self.gone(os.path.join(self.tmp, "inner"))
+
+    def test_a_command_macq_may_not_signal_keeps_the_slot_without_crashing(self):
+        m, job = self.in_process(1)
+        m.signal_tree = lambda tree, signum: None
+        began = time.monotonic()
+
+        class RootOwned:
+            pid, held = 2 ** 22 + 1, []
+
+            def poll(self):
+                return 0 if time.monotonic() - began > 2.5 else None
+
+            def terminate(self):
+                raise PermissionError
+
+            kill = terminate
+
+        self.assertEqual(m.finish(job, RootOwned()), 124)
+
+    def test_a_second_signal_while_leaving_is_harmless(self):
+        gate, holder = self.hold_slot()
+        p = self.run_job("true")
+        wait_for(lambda: len(self.state()["jobs"]) == 2, what="join")
+        with open(os.path.join(self.home, "lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # so it is caught part way out
+            time.sleep(0.3)
+            p.send_signal(signal.SIGTERM)
+            time.sleep(0.3)
+            p.send_signal(signal.SIGTERM)
+            time.sleep(0.3)
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 128 + signal.SIGTERM, err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.state()["recent"][-1]["outcome"], "stopped")
+        self.open_gate(gate)
+
+    def test_says_when_a_limit_cannot_apply(self):
+        rc, out, err = self.finish(self.run_job(
+            sys.executable, SCRIPT, "run", "--limit", "5m", "--", "echo", "inner"))
+        self.assertEqual((rc, out.strip()), (0, "inner"), err)
+        self.assertIn("--limit has no effect", err)
+
+    def test_a_bad_limit_says_what_is_wrong(self):
+        rc, _, err = self.finish(self.start(["run", "--limit", "90", "--", "true"]))
+        self.assertEqual(rc, 2)
+        self.assertIn("'90'", err)
+        self.assertIn("1h30m", err.splitlines()[0])
+
+
+class StatusData(Base):
+    def data(self):
+        rc, out, err = self.finish(self.start(["status", "--json"]))
+        self.assertEqual(rc, 0, err)
+        return json.loads(out)
+
+    def test_an_idle_queue(self):
+        data = self.data()
+        self.assertEqual((data["running"], data["waiting"], data["outside"], data["recent"]),
+                         (None, [], [], []))
+        self.assertEqual(data["version"], 1)
+        self.assertLess(abs(data["generated_at"] - time.time()), 30)
+
+    def test_running_and_waiting_jobs(self):
+        gate, cmd = self.gate("hold")
+        os.makedirs(self.home)
+        with open(os.path.join(self.home, "state.json"), "w") as f:
+            json.dump({"next_seq": 1, "jobs": [],
+                       "history": {json.dumps(["proj", cmd]): [500]}}, f)
+        self.run_job(*cmd)
+        wait_for(self.running, what="running")
+        self.run_job("echo", "x y")
+        wait_for(lambda: len(self.state()["jobs"]) == 2, what="join")
+        data = self.data()
+        now = data["running"]
+        self.assertEqual((now["project"], now["argv"], now["usual_seconds"], now["limit_seconds"]),
+                         ("proj", cmd, 500, 7200))
+        self.assertEqual(now["cwd"], os.path.realpath(self.work))
+        self.assertFalse(now["owner_gone"])
+        (queued,) = data["waiting"]
+        self.assertEqual((queued["place"], queued["argv"], queued["moved"]),
+                         (1, ["echo", "x y"], False))
+        self.assertTrue(400 < queued["starts_in_seconds"] <= 500, queued)
+        self.assertEqual(len(queued["id"]), 32)
+        self.open_gate(gate)
+
+    def test_outside_builds_are_listed(self):
+        other = self.outside()
+        (found,) = wait_for(lambda: self.data()["outside"], what="outside build")
+        self.assertEqual((found["pid"], found["name"]), (other.pid, FAKE))
+
+    def test_recent_results_newest_first(self):
+        self.finish(self.run_job("true"))
+        self.finish(self.run_job("sh", "-c", "exit 3"))
+        self.finish(self.run_job("macqtest-no-such-command"))
+        gate, cmd = self.gate()
+        p = self.run_job(*cmd)
+        wait_for(lambda: self.running() and self.running()[0].get("child_pid"), what="child")
+        queued = self.run_job("echo", "never")
+        wait_for(lambda: len(self.state()["jobs"]) == 2, what="join")
+        queued.send_signal(signal.SIGTERM)
+        self.finish(queued)
+        p.send_signal(signal.SIGTERM)
+        self.finish(p)
+        recent = self.data()["recent"]
+        self.assertEqual([(j["outcome"], j["exit"]) for j in recent],
+                         [("stopped", 143), ("stopped", 143), ("failed", 127), ("failed", 3),
+                          ("passed", 0)])
+        self.assertIsNone(recent[1]["ran_seconds"])  # it never started
+        passed = recent[-1]
+        self.assertEqual((passed["project"], passed["argv"]), ("proj", ["true"]))
+        self.assertGreaterEqual(passed["ran_seconds"], 0)
+        self.assertGreaterEqual(passed["waited_seconds"], 0)
+        self.assertIn("Recent:", self.status())
+        self.assertIn("passed", self.status())
+
+    def test_a_job_that_vanished_is_reported_lost(self):
+        gate, cmd = self.gate()
+        holder = self.run_job(*cmd, start_new_session=True)
+        wait_for(lambda: self.running() and self.running()[0].get("child_pid"), what="child")
+        os.killpg(holder.pid, signal.SIGKILL)  # our own job and its command
+        holder.wait()
+        (lost,) = wait_for(lambda: self.data()["recent"], what="the record")
+        self.assertEqual((lost["outcome"], lost["exit"]), ("lost", None))
+
+    def test_only_the_latest_results_are_kept(self):
+        m = load_module()
+        state = {"recent": []}
+        for i in range(m.KEEP_RECENT + 5):
+            m.remember(state, {"id": str(i), "project": "p", "argv": [], "cwd": "/",
+                               "commit": None, "dirty": None, "joined_at": 0}, "passed", 0)
+        self.assertEqual(len(state["recent"]), m.KEEP_RECENT)
+        self.assertEqual(state["recent"][-1]["id"], str(m.KEEP_RECENT + 4))
+
+    def test_unknown_status_flag_is_a_usage_error(self):
+        self.assertEqual(self.finish(self.start(["status", "--jsn"]))[0], 2)
 
 
 class DeadOwners(Base):
