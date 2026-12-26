@@ -27,14 +27,19 @@ Recent:
 
 ## Install
 
-macOS only. A single Python 3 script with no dependencies (tested with
-Python 3.9 and 3.12).
+macOS 13 or later. Building needs the Swift compiler from Xcode or its command
+line tools.
 
 ```sh
 git clone https://github.com/joshuabragge/macq.git
-mkdir -p ~/.local/bin
-install -m 755 macq/macq ~/.local/bin/macq   # ~/.local/bin must be on your PATH
+macq/cli/build.sh --install   # puts it in ~/.local/bin, which must be on your PATH
 ```
+
+Or install the menu bar app (below), which carries its own copy of `macq`.
+
+Coming from the Python version: install either way to replace it. Both use the
+same files in `~/.macq`, so jobs already queued or running are not disturbed, and
+old and new copies take turns on one queue.
 
 ## Use
 
@@ -133,8 +138,7 @@ without saying how it ended). `macq status` lists the last five.
 
 ## Menu bar app
 
-A small app that shows the queue in the menu bar (macOS 13 or later, built with
-the Swift compiler from Xcode or its command line tools).
+A small app that shows the queue in the menu bar.
 
 ```sh
 menubar/install.sh    # builds it, puts it in ~/Applications and opens it
@@ -152,8 +156,18 @@ their worktree or folder, so several runs of one script can be told apart. Point
 a waiting job (or right-click it) to run it next or cancel it. Turn on **Open at
 login** to keep the app after a restart. Animations stop under Reduce Motion.
 
-The app runs `~/.local/bin/macq`; set `MACQ_BIN` to use another. To remove it,
-turn off Open at login, choose Quit, and delete `~/Applications/macq menu.app`.
+The panel has two buttons for using `macq` from a terminal or a coding agent:
+
+* **Install command line tool** links `~/.local/bin/macq` to the copy inside the
+  app, so the two are updated together. It asks before replacing another `macq`,
+  and works only once the app is in an Applications folder.
+* **Copy agent instructions** copies the text under
+  [Tell your coding agent](#tell-your-coding-agent), for your `CLAUDE.md` or
+  `AGENTS.md`.
+
+The app runs its own copy of `macq`; set `MACQ_BIN` to use another. To remove
+it, turn off Open at login, choose Quit, delete `~/Applications/macq menu.app`,
+and delete `~/.local/bin/macq` if it links into the app.
 
 ## How it behaves
 
@@ -202,7 +216,7 @@ secrets in command arguments.
 ## Test
 
 ```sh
-tests/run.sh    # fake jobs only; does not touch your real queue
+tests/run.sh    # builds macq, then fake jobs only; does not touch your real queue
 python3 -m unittest tests.test_menubar    # the menu bar app, against a fake macq
 ```
 

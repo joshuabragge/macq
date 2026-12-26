@@ -243,13 +243,85 @@ class Actions(Base):
                          (1, "Cannot run macq at " + self.fake))
 
 
+class CommandLineTool(unittest.TestCase):
+    """Install Command Line Tool, against a made-up home folder."""
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="macq-menu-home-"))
+        self.link = os.path.join(self.home, ".local", "bin", "macq")
+        app = os.path.join(self.home, "Applications", "macq menu.app")
+        shutil.copytree(APP, app, symlinks=True)
+        self.binary = os.path.join(app, "Contents", "MacOS", "macq-menu")
+        self.bundled = os.path.join(app, "Contents", "Resources", "macq")
+
+    def tearDown(self):
+        shutil.rmtree(self.home)
+
+    def install(self, *args, binary=None):
+        env = dict(os.environ, HOME=self.home)
+        env.pop("MACQ_BIN", None)
+        done_run = subprocess.run([binary or self.binary, "--install-cli", *args], env=env,
+                                  capture_output=True, text=True, timeout=60)
+        return done_run.returncode, done_run.stdout.strip()
+
+    def occupy(self):
+        os.makedirs(os.path.dirname(self.link))
+        with open(self.link, "w") as f:
+            f.write("someone else's")
+
+    def test_links_to_the_copy_inside_the_app(self):
+        self.assertEqual(self.install()[0], 0)
+        self.assertEqual(os.readlink(self.link), self.bundled)
+        self.assertEqual(self.install()[0], 0)  # again changes nothing
+
+    def test_asks_before_replacing_what_is_there(self):
+        self.occupy()
+        code, out = self.install()
+        self.assertEqual(code, 3, out)
+        with open(self.link) as f:
+            self.assertEqual(f.read(), "someone else's")
+        self.assertEqual(self.install("--replace")[0], 0)
+        self.assertEqual(os.readlink(self.link), self.bundled)
+
+    def test_never_replaces_a_folder(self):
+        os.makedirs(self.link)
+        code, out = self.install("--replace")
+        self.assertEqual(code, 1, out)
+        self.assertTrue(os.path.isdir(self.link))
+
+    def test_refuses_from_outside_the_applications_folder(self):
+        code, out = self.install(binary=BINARY)  # as when run from the disk image
+        self.assertEqual(code, 1)
+        self.assertIn("Applications", out)
+        self.assertFalse(os.path.lexists(self.link))
+
+    def test_the_app_reads_the_queue_with_its_own_macq(self):
+        env = dict(os.environ, HOME=self.home, MACQ_HOME=os.path.join(self.home, "queue"),
+                   MACQ_WATCH="macqtest-none")
+        env.pop("MACQ_BIN", None)
+        done_run = subprocess.run([self.binary, "--render"], env=env, capture_output=True,
+                                  text=True, timeout=60)
+        self.assertIn("Queue is clear", done_run.stdout)
+
+    def test_agent_instructions(self):
+        done_run = subprocess.run([BINARY, "--agent-instructions"], capture_output=True,
+                                  text=True, timeout=60)
+        self.assertEqual(done_run.returncode, 0)
+        self.assertIn("macq run -- <command>", done_run.stdout)
+        with open(os.path.join(ROOT, "README.md")) as f:
+            readme = " ".join(f.read().replace("\n> ", " ").split())
+        self.assertIn(" ".join(done_run.stdout.split()), readme)
+
+
 class Bundle(unittest.TestCase):
     def test_bundle(self):
         with open(os.path.join(APP, "Contents", "Info.plist"), "rb") as f:
             info = plistlib.load(f)
         self.assertTrue(info["LSUIElement"])
         self.assertEqual(info["CFBundleIdentifier"], "io.github.joshuabragge.macq-menu")
-        subprocess.run(["codesign", "--verify", APP], check=True)
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", APP], check=True)
+        bundled = os.path.join(APP, "Contents", "Resources", "macq")
+        subprocess.run([bundled, "--help"], check=True, capture_output=True)
 
 
 if __name__ == "__main__":

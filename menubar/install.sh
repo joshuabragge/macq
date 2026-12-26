@@ -7,10 +7,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 build() {
   app="$1/macq menu.app"
-  mkdir -p "$app/Contents/MacOS"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  sh "$here/../cli/build.sh" "$app/Contents/Resources/macq"
   swiftc -O -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
     -o "$app/Contents/MacOS/macq-menu" \
-    "$here/Status.swift" "$here/Model.swift" "$here/Panel.swift" "$here/main.swift"
+    "$here/CommandLineTool.swift" "$here/Status.swift" "$here/Model.swift" "$here/Panel.swift" "$here/main.swift"
   cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -25,6 +26,7 @@ build() {
 </dict>
 </plist>
 PLIST
+  codesign --force --sign - "$app/Contents/Resources/macq"  # inside before outside
   codesign --force --sign - "$app"
 }
 

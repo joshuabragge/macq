@@ -61,6 +61,12 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.cancel = { [weak self] in self?.act(.cancel, $0) }
         state.toggleLogin = { [weak self] in self?.toggleLogin() }
         state.quit = { NSApp.terminate(nil) }
+        state.installTool = { [weak self] in self?.installTool(replace: $0) }
+        state.copyInstructions = { [weak self] in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(agentInstructions, forType: .string)
+            self?.state.copied = true
+        }
         panel.contentView = FirstClickView(rootView: PanelRoot(state: state))
     }
 
@@ -125,6 +131,10 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.asking = nil
         state.problem = nil
         state.loginOn = SMAppService.mainApp.status == .enabled
+        if case .installed = CommandLineTool.status { state.toolInstalled = true }
+        else { state.toolInstalled = false }
+        state.askingReplace = false
+        state.copied = false
         state.isOpen = true
         show()
         panel.makeKeyAndOrderFront(nil)
@@ -163,6 +173,17 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func installTool(replace: Bool) {
+        state.problem = nil
+        state.askingReplace = false
+        if !replace, case .taken = CommandLineTool.status {
+            state.askingReplace = true
+            return
+        }
+        state.problem = CommandLineTool.install(replace: replace)
+        state.toolInstalled = state.problem == nil
+    }
+
     private func toggleLogin() {
         let login = SMAppService.mainApp
         do {
@@ -193,6 +214,21 @@ if arguments.first == "--act", arguments.count == 3, let action = Action(rawValu
         print(problem)
         exit(1)
     }
+    exit(0)
+}
+
+if arguments.first == "--install-cli" {
+    let replace = arguments.contains("--replace")
+    let taken: Bool
+    if case .taken = CommandLineTool.status { taken = true } else { taken = false }
+    if let problem = CommandLineTool.install(replace: replace) {
+        print(problem)
+        exit(taken && !replace ? 3 : 1)
+    }
+    exit(0)
+}
+if arguments.first == "--agent-instructions" {
+    print(agentInstructions)
     exit(0)
 }
 

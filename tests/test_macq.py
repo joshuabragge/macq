@@ -38,6 +38,12 @@ def under_test():
 
 
 MACQ = under_test()
+
+# Started with nohup or `&`, as a queued run often is, we inherit ignored signals, and so would
+# every macq under test.
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    if signal.getsignal(signum) is signal.SIG_IGN:
+        signal.signal(signum, signal.SIG_DFL)
 FAKE = "macqtest-builder-%d" % os.getpid()  # stands in for an outside build; unique per test process
 
 

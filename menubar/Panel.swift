@@ -20,6 +20,11 @@ final class PanelState: ObservableObject {
     @Published var asking: String?
     @Published var problem: String?
     @Published var loginOn = false
+    @Published var toolInstalled = false
+    @Published var askingReplace = false
+    @Published var copied = false
+    var installTool: (_ replace: Bool) -> Void = { _ in }
+    var copyInstructions: () -> Void = {}
     var moveToFront: (String) -> Void = { _ in }
     var cancel: (String) -> Void = { _ in }
     var toggleLogin: () -> Void = {}
@@ -191,6 +196,7 @@ struct PanelView: View {
     private var footer: some View {
         VStack(spacing: 0) {
             Rectangle().fill(Ink.edge).frame(height: 1)
+            if state.askingReplace { replaceTool } else { tool }
             HStack {
                 Button(action: state.toggleLogin) {
                     Text(state.loginOn ? "✓ Open at login" : "Open at login")
@@ -204,6 +210,39 @@ struct PanelView: View {
             .padding(.vertical, 4)
         }
         .padding(.top, 8)
+    }
+
+    /// The command for shells and agents, and what to tell an agent about it.
+    private var tool: some View {
+        HStack {
+            if state.toolInstalled {
+                Text("✓ Command line tool").font(.system(size: 12)).foregroundColor(Ink.dim)
+                    .padding(.horizontal, 10)
+            } else {
+                Button("Install command line tool") { state.installTool(false) }
+            }
+            Spacer()
+            Button(state.copied ? "✓ Copied" : "Copy agent instructions",
+                   action: state.copyInstructions)
+        }
+        .buttonStyle(QuietButton())
+        .padding(.horizontal, 6)
+        .padding(.top, 4)
+    }
+
+    private var replaceTool: some View {
+        HStack(spacing: 8) {
+            Text("Replace the macq in ~/.local/bin?").font(.system(size: 12))
+            Spacer(minLength: 0)
+            Button("Keep") { state.askingReplace = false }
+                .buttonStyle(ChipButton())
+                .keyboardShortcut(.defaultAction)
+            Button("Replace") { state.installTool(true) }
+                .buttonStyle(ChipButton(ground: Ink.danger, text: .white))
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .padding(.top, 6)
     }
 }
 

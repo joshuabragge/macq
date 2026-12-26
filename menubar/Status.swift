@@ -49,8 +49,7 @@ enum FetchError: Error {
 }
 
 var macqPath: String {
-    ProcessInfo.processInfo.environment["MACQ_BIN"]
-        ?? NSString(string: "~/.local/bin/macq").expandingTildeInPath
+    ProcessInfo.processInfo.environment["MACQ_BIN"] ?? CommandLineTool.bundled
 }
 
 /// Runs macq and waits for it, stopping it if it hangs. nil when it cannot be started.
