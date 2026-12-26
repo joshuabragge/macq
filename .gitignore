@@ -1,1 +1,7 @@
 __pycache__/
+dist/
+# keys and certificates never belong in the repository
+*.p12
+*.p8
+*.cer
+*.certSigningRequest

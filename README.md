@@ -169,6 +169,25 @@ The app runs its own copy of `macq`; set `MACQ_BIN` to use another. To remove
 it, turn off Open at login, choose Quit, delete `~/Applications/macq menu.app`,
 and delete `~/.local/bin/macq` if it links into the app.
 
+## Release a disk image
+
+Needs a "Developer ID Application" certificate in your keychain and, once:
+
+```sh
+xcrun notarytool store-credentials macq --apple-id <Apple ID> --team-id <team ID>
+```
+
+Then:
+
+```sh
+./release.sh 1.0              # dist/macq-1.0.dmg, signed, notarized and stapled
+./release.sh --unsigned 1.0   # to try the build without a certificate
+```
+
+The image holds the app for Apple silicon and Intel. macOS asks for your
+keychain password while signing: click **Allow**, not **Always Allow**, or
+anything on the Mac can sign as you.
+
 ## How it behaves
 
 - One job at a time, first come first served unless reordered, for one user account.
@@ -218,6 +237,7 @@ secrets in command arguments.
 ```sh
 tests/run.sh    # builds macq, then fake jobs only; does not touch your real queue
 python3 -m unittest tests.test_menubar    # the menu bar app, against a fake macq
+python3 -m unittest tests.test_release    # release.sh; builds an unsigned disk image
 ```
 
 ## License
