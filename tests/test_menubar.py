@@ -1,6 +1,7 @@
 """Menu bar app tests. Every test points the app at a fake macq; the real queue is never read."""
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -181,6 +182,15 @@ class Actions(Base):
         done_run = self.app("--act", "cancel", "abc123")
         self.assertEqual((done_run.returncode, done_run.stdout.strip()),
                          (1, "Cannot run macq at " + self.fake))
+
+
+class Bundle(unittest.TestCase):
+    def test_bundle(self):
+        with open(os.path.join(APP, "Contents", "Info.plist"), "rb") as f:
+            info = plistlib.load(f)
+        self.assertTrue(info["LSUIElement"])
+        self.assertEqual(info["CFBundleIdentifier"], "io.github.joshuabragge.macq-menu")
+        subprocess.run(["codesign", "--verify", APP], check=True)
 
 
 if __name__ == "__main__":

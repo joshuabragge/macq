@@ -131,6 +131,26 @@ Unknown values are `null`. `outcome` is `passed`, `failed`, `timed_out`,
 `cancelled`, `stopped` (its `macq run` was signalled) or `lost` (it vanished
 without saying how it ended). `macq status` lists the last five.
 
+## Menu bar app
+
+A small app that shows the queue in the menu bar (macOS 13 or later, built with
+the Swift compiler from Xcode or its command line tools).
+
+```sh
+menubar/install.sh    # builds it, puts it in ~/Applications and opens it
+```
+
+The item shows the time left on the running job, or the time so far when macq has
+no past runs to go by, then how many jobs wait: `4m · 2`. A dot on the icon means
+a job failed, timed out or was lost since you last opened the menu.
+
+The menu lists the running job, the waiting jobs, builds started without macq and
+the last five results. A waiting job's submenu moves it to the front or cancels
+it. Turn on **Open at Login** there to keep it after a restart.
+
+The app runs `~/.local/bin/macq`; set `MACQ_BIN` to use another. To remove it,
+turn off Open at Login, choose Quit, and delete `~/Applications/macq menu.app`.
+
 ## How it behaves
 
 - One job at a time, first come first served unless reordered, for one user account.
@@ -179,6 +199,7 @@ secrets in command arguments.
 
 ```sh
 tests/run.sh    # fake jobs only; does not touch your real queue
+python3 -m unittest tests.test_menubar    # the menu bar app, against a fake macq
 ```
 
 ## License

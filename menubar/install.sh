@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds the menu bar app.
+#   menubar/install.sh                      build, put in ~/Applications and open
 #   menubar/install.sh --build-only <dir>   write "<dir>/macq menu.app"
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,9 +24,28 @@ build() {
 </dict>
 </plist>
 PLIST
+  codesign --force --sign - "$app"
+}
+
+install_app() {
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  build "$work"
+  target="$HOME/Applications/macq menu.app"
+  if [ -e "$target" ]; then
+    grep -q io.github.joshuabragge.macq-menu "$target/Contents/Info.plist" ||
+      { echo "$target is something else; not replacing it" >&2; exit 1; }
+    pkill -f "^$target/Contents/MacOS/macq-menu" || true
+    rm -rf "$target"
+  fi
+  mkdir -p "$HOME/Applications"
+  mv "$work/macq menu.app" "$target"
+  open "$target"
+  echo "installed $target"
 }
 
 case "${1:-}" in
+  "") install_app ;;
   --build-only) build "${2:?a folder to build into}" ;;
-  *) echo "usage: menubar/install.sh --build-only <dir>" >&2; exit 2 ;;
+  *) echo "usage: menubar/install.sh [--build-only <dir>]" >&2; exit 2 ;;
 esac
