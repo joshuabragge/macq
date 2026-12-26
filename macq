@@ -65,6 +65,7 @@ FORWARD = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 HOME = os.path.expanduser(os.environ.get("MACQ_HOME") or "~/.macq")
 POLL = float(os.environ.get("MACQ_POLL") or 1.0)
 GRACE = float(os.environ.get("MACQ_GRACE") or 30.0)  # between TERM and KILL at the time limit
+PS = os.environ.get("MACQ_PS") or "/bin/ps"  # for the tests
 WATCH = tuple(os.environ["MACQ_WATCH"].split(",")) if os.environ.get("MACQ_WATCH") else DEFAULT_WATCH
 
 
@@ -84,7 +85,7 @@ def ps(args):
     """ps output lines, or None when ps itself could not be trusted."""
     env = dict(os.environ, LC_ALL="C", TZ="UTC")  # start times must compare equal across sessions
     try:
-        done = subprocess.run(["/bin/ps"] + args, capture_output=True, text=True, env=env, timeout=30)
+        done = subprocess.run([PS] + args, capture_output=True, text=True, env=env, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     # exit 1 with no complaint just means "none of those pids exist"

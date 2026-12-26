@@ -3,6 +3,10 @@
 # Stops at the first failure: tests already running finish, no more are started.
 cd "$(dirname "$0")/.." || exit 1
 out=$(mktemp -d) || exit 1
+if [ -z "$MACQ_UNDER_TEST" ]; then  # build once for every test
+  sh cli/build.sh "$out/macq" || exit 1
+  export MACQ_UNDER_TEST="$out/macq"
+fi
 awk '/^class /{c=$2; sub(/\(.*/,"",c)} /^    def test_/{n=$2; sub(/\(.*/,"",n); print "tests.test_macq." c "." n}' \
   tests/test_macq.py |
   awk '/twenty/{first = $0; next} {rest = rest $0 "\n"} END{printf "%s\n%s", first, rest}' > "$out/list"

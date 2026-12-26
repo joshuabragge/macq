@@ -1,14 +1,18 @@
 """macq tests. Fake jobs only; nothing here builds or tests real code.
 
+They run macq as a command: MACQ_UNDER_TEST if set (tests/run.sh sets it), else a fresh build.
+
 Every test uses its own MACQ_HOME and watches a made-up process name, so the
 real queue and real builds on the machine are neither touched nor waited for.
 """
+import atexit
+import contextlib
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
+import pty
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -17,16 +21,24 @@ import tempfile
 import time
 import unittest
 
-SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "macq")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def under_test():
+    path = os.environ.get("MACQ_UNDER_TEST")
+    if not path:
+        build = tempfile.mkdtemp(prefix="macq-build-")
+        atexit.register(shutil.rmtree, build, ignore_errors=True)
+        path = os.path.join(build, "macq")
+        subprocess.run(["sh", os.path.join(ROOT, "cli", "build.sh"), path], check=True)
+    path = os.path.abspath(path)
+    with open(path, "rb") as f:
+        first = f.readline()
+    return [sys.executable, path] if b"python" in first else [path]
+
+
+MACQ = under_test()
 FAKE = "macqtest-builder-%d" % os.getpid()  # stands in for an outside build; unique per test process
-
-
-def load_module():
-    loader = importlib.machinery.SourceFileLoader("macq_mod", SCRIPT)
-    spec = importlib.util.spec_from_loader("macq_mod", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
 
 
 def wait_for(predicate, timeout=30, what="condition"):
@@ -61,7 +73,7 @@ class Base(unittest.TestCase):
 
     def start(self, args, cwd=None, env=None, **kw):
         p = subprocess.Popen(
-            [sys.executable, SCRIPT] + args, cwd=cwd or self.work, env=env or self.env,
+            MACQ + args, cwd=cwd or self.work, env=env or self.env,
             stdout=kw.pop("stdout", subprocess.PIPE), stderr=kw.pop("stderr", subprocess.PIPE),
             text=True, **kw)
         self.procs.append(p)
@@ -88,6 +100,32 @@ class Base(unittest.TestCase):
 
     def running(self):
         return [j for j in self.state()["jobs"] if j["status"] == "running"]
+
+    @contextlib.contextmanager
+    def edit_state(self):
+        """Change the state file the way another macq would: under its lock."""
+        path = os.path.join(self.home, "state.json")
+        with open(os.path.join(self.home, "lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(path) as f:
+                state = json.load(f)
+            yield state
+            with open(path + ".test", "w") as f:
+                json.dump(state, f)
+            os.replace(path + ".test", path)
+
+    def seed_state(self, **fields):
+        os.makedirs(self.home, exist_ok=True)
+        with open(os.path.join(self.home, "state.json"), "w") as f:
+            json.dump(dict({"next_seq": 1, "jobs": [], "history": {}}, **fields), f)
+
+    def fake_ps(self, body):
+        """Stand in for ps. The body sees the arguments; falling through runs the real one."""
+        path = os.path.join(self.tmp, "ps")
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\n{body}\nexec /bin/ps "$@"\n')
+        os.chmod(path, 0o755)
+        return dict(self.env, MACQ_PS=path)
 
     def gate(self, name="gate"):
         """A job body that runs until the test creates the gate file."""
@@ -134,7 +172,7 @@ class Running(Base):
 
     def test_nested_run_inside_a_job_does_not_deadlock(self):
         rc, out, err = self.finish(self.run_job(
-            sys.executable, SCRIPT, "run", "--", "echo", "inner"), timeout=20)
+            *MACQ, "run", "--", "echo", "inner"), timeout=20)
         self.assertEqual(rc, 0, err)
         self.assertEqual(out.strip(), "inner")
 
@@ -154,20 +192,22 @@ class Running(Base):
 
     def test_nested_command_gets_default_sigpipe(self):
         rc, out, err = self.finish(self.run_job(
-            sys.executable, SCRIPT, "run", "--", "sh", "-c", "yes | head -n 1"), timeout=20)
+            *MACQ, "run", "--", "sh", "-c", "yes | head -n 1"), timeout=20)
         self.assertEqual(rc, 0, err)
         self.assertNotIn("Broken pipe", err)
 
     def test_history_drops_the_least_recently_used_command(self):
-        m = load_module()
-        history = {}
-        for i in range(m.MAX_COMMANDS):
-            m.record(history, str(i), 1)
-        m.record(history, "0", 2)
-        m.record(history, "new", 3)
-        self.assertEqual(len(history), m.MAX_COMMANDS)
-        self.assertEqual(history["0"], [1, 2])
-        self.assertNotIn("1", history)
+        used = json.dumps(["proj", ["true"]])
+        history = {used: [1]}  # the oldest entry, until it is used again
+        history.update({str(i): [1] for i in range(199)})
+        self.seed_state(history=history)
+        self.assertEqual(self.finish(self.run_job("true"))[0], 0)
+        self.assertEqual(list(self.state()["history"])[-1], used)
+        self.assertEqual(self.finish(self.run_job("echo"))[0], 0)  # one command too many
+        history = self.state()["history"]
+        self.assertEqual(len(history), 200)
+        self.assertIn(used, history)
+        self.assertNotIn("0", history)
 
 
 class Ordering(Base):
@@ -325,9 +365,7 @@ class Reordering(Base):
         for place, name in enumerate("cab", 1):
             wait_for(lambda: "place %d;" % place in self.said(name), what="new place of " + name)
         # lose the waiting records but not the running one, so none can start early
-        m = load_module()
-        m.HOME = self.home
-        with m.locked_state() as state:
+        with self.edit_state() as state:
             state["jobs"] = [j for j in state["jobs"] if j["status"] == "running"]
         wait_for(lambda: len(self.state()["jobs"]) == 4, what="all restored")
         self.assertEqual(self.names(), ["c", "a", "b"])
@@ -336,10 +374,9 @@ class Reordering(Base):
     def test_reorder_works_when_two_jobs_hold_the_same_number(self):
         gate, holder = self.hold_slot()
         jobs = [self.join(n) for n in "ab"]
-        m = load_module()
-        m.HOME = self.home
-        with m.locked_state() as state:  # what two waiters putting themselves back can leave
-            first, second = m.waiting(state)
+        with self.edit_state() as state:  # what two waiters putting themselves back can leave
+            first, second = sorted((j for j in state["jobs"] if j["status"] == "waiting"),
+                                   key=lambda j: j["seq"])
             second["seq"] = first["seq"]
         self.assertEqual(self.macq("next", self.id_of("b"))[0], 0)
         self.assertEqual(self.names(), ["b", "a"])
@@ -498,9 +535,14 @@ class TimeLimit(Limits):
         for flags in (["--next", "--limit", "1h30m"], ["--limit", "90m", "--next"]):
             rc, out, err = self.finish(self.start(["run", *flags, "--", "echo", "hi"]))
             self.assertEqual((rc, out.strip()), (0, "hi"), err)
-        m = load_module()
-        self.assertEqual([m.parse_limit(t) for t in ("45s", "30m", "2h", "1h30m", "none")],
-                         [45, 1800, 7200, 5400, 0])
+
+    def test_every_form_of_limit_is_understood(self):
+        for text, seconds in (("45s", 45), ("30m", 1800), ("2h", 7200), ("1h30m", 5400),
+                              ("none", 0)):
+            rc, out, err = self.finish(self.limited(
+                text, "cat", os.path.join(self.home, "state.json")))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["jobs"][0]["limit"], seconds, text)
 
     def test_bad_limits_run_nothing(self):
         for flags in (["--limit", "5"], ["--limit", "0m"], ["--limit", "soon"], ["--limit"],
@@ -588,54 +630,26 @@ class TimeLimitEdges(Limits):
 
     def test_time_asleep_does_not_count_against_an_orphan(self):
         self.orphan("1h", *self.forever())
-        m = load_module()
-        m.HOME = self.home
-        with m.locked_state() as state:  # as after a long sleep: the wall clock ran on
-            m.running(state)["started_at"] -= 10000
+        with self.edit_state() as state:  # as after a long sleep: the wall clock ran on
+            next(j for j in state["jobs"] if j["status"] == "running")["started_at"] -= 10000
         p = self.run_job("true")
         time.sleep(1.0)
         self.assertIsNone(p.poll(), "stopped a job that had hardly run")
         self.assertFalse(self.running()[0].get("timed_out"))
 
-    def in_process(self, limit):
-        """The module, set up to run finish() in this process."""
-        m = load_module()
-        m.HOME, m.GRACE, m.POLL = self.home, 0.3, 0.05
-        for signum in m.FORWARD:
-            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
-        job = {"id": "j", "seq": 1, "pid": os.getpid(), "pid_start": "x", "status": "running",
-               "project": "p", "argv": ["x"], "key": "k", "cwd": "/", "commit": None,
-               "dirty": None, "joined_at": time.time(), "started_at": time.time(), "limit": limit}
-        return m, job
-
     def test_a_failed_process_listing_at_the_limit_is_tried_again(self):
-        m, job = self.in_process(1)
-        child = subprocess.Popen(self.stubborn_grandchild())
-        child.held = []
-        self.procs.append(child)
-        real, failures = m.process_table, [None, None, None]
-        m.process_table = lambda: failures.pop() if failures else real()
-        self.assertEqual(m.finish(job, child), 124)
-        self.assertEqual(failures, [])
-        self.gone(os.path.join(self.tmp, "inner"))
-
-    def test_a_command_macq_may_not_signal_keeps_the_slot_without_crashing(self):
-        m, job = self.in_process(1)
-        m.signal_tree = lambda tree, signum: None
-        began = time.monotonic()
-
-        class RootOwned:
-            pid, held = 2 ** 22 + 1, []
-
-            def poll(self):
-                return 0 if time.monotonic() - began > 2.5 else None
-
-            def terminate(self):
-                raise PermissionError
-
-            kill = terminate
-
-        self.assertEqual(m.finish(job, RootOwned()), 124)
+        broken = os.path.join(self.tmp, "broken")
+        env = self.fake_ps(f'[ -e "{broken}" ] && case "$1" in -axww) exit 2;; esac')
+        p = self.start(["run", "--limit", "1s", "--"] + self.stubborn_grandchild(), env=env)
+        inner = os.path.join(self.tmp, "inner")
+        wait_for(lambda: os.path.exists(inner), what="grandchild")
+        open(broken, "w").close()
+        time.sleep(1.5)
+        self.assertIsNone(p.poll(), "stopped without knowing what to stop")
+        os.remove(broken)
+        rc, _, err = self.finish(p, timeout=20)
+        self.assertEqual(rc, 124, err)
+        self.gone(inner)
 
     def test_a_second_signal_while_leaving_is_harmless(self):
         gate, holder = self.hold_slot()
@@ -656,7 +670,7 @@ class TimeLimitEdges(Limits):
 
     def test_says_when_a_limit_cannot_apply(self):
         rc, out, err = self.finish(self.run_job(
-            sys.executable, SCRIPT, "run", "--limit", "5m", "--", "echo", "inner"))
+            *MACQ, "run", "--limit", "5m", "--", "echo", "inner"))
         self.assertEqual((rc, out.strip()), (0, "inner"), err)
         self.assertIn("--limit has no effect", err)
 
@@ -743,13 +757,12 @@ class StatusData(Base):
         self.assertEqual((lost["outcome"], lost["exit"]), ("lost", None))
 
     def test_only_the_latest_results_are_kept(self):
-        m = load_module()
-        state = {"recent": []}
-        for i in range(m.KEEP_RECENT + 5):
-            m.remember(state, {"id": str(i), "project": "p", "argv": [], "cwd": "/",
-                               "commit": None, "dirty": None, "joined_at": 0}, "passed", 0)
-        self.assertEqual(len(state["recent"]), m.KEEP_RECENT)
-        self.assertEqual(state["recent"][-1]["id"], str(m.KEEP_RECENT + 4))
+        old = [{"id": str(i), "project": "p", "argv": [], "cwd": "/", "outcome": "passed",
+                "ended_at": 0, "started_at": 0, "ran_seconds": 1} for i in range(50)]
+        self.seed_state(recent=old)
+        self.assertEqual(self.finish(self.run_job("true"))[0], 0)
+        recent = self.state()["recent"]
+        self.assertEqual((len(recent), recent[0]["id"]), (50, "1"))
 
     def test_unknown_status_flag_is_a_usage_error(self):
         self.assertEqual(self.finish(self.start(["status", "--jsn"]))[0], 2)
@@ -878,7 +891,7 @@ class OutsideRuns(Base):
         self.assertIn(FAKE, err)
 
     def test_called_from_inside_an_outside_build_does_not_wait_on_it(self):
-        script = f"'{sys.executable}' '{SCRIPT}' run -- echo inner; true"
+        script = f"{shlex.join(MACQ)} run -- echo inner; true"
         p = subprocess.Popen([FAKE, "-c", script], executable="/bin/sh", cwd=self.work,
                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
@@ -905,8 +918,6 @@ class OutsideRuns(Base):
         self.open_gate(gate)
 
     def test_matcher_recognises_real_builds_only(self):
-        m = load_module()
-        watch = m.DEFAULT_WATCH
         x = "/Applications/Xcode.app/Contents/Developer/usr/bin/"
         yes = [
             (x + "xcodebuild", x + "xcodebuild test -scheme A"),
@@ -933,10 +944,21 @@ class OutsideRuns(Base):
             ("bash", "bash /x/wrap.py /y/ci-local.sh"),
             ("bash", "bash /x/wrap --log /y/ci-local.sh"),
         ]
-        for comm, command in yes:
-            self.assertTrue(m.watched_name(comm, command, watch), command)
-        for comm, command in no:
-            self.assertFalse(m.watched_name(comm, command, watch), command)
+        cases = yes + no
+        table = os.path.join(self.tmp, "table")
+        commands = os.path.join(self.tmp, "commands")
+        with open(table, "w") as t, open(commands, "w") as c:
+            for pid, (comm, command) in enumerate(cases, 900001):
+                t.write(f"{pid} 1 S {comm}\n")
+                c.write(f"{pid} {command}\n")
+        env = self.fake_ps(f'case "$*" in *comm=*) cat "{table}"; exit;; '
+                           f'*command=*) for asked; do :; done; '
+                           f'awk -v asked=",$asked," \'index(asked, "," $1 ",")\' "{commands}"; exit;; esac')
+        del env["MACQ_WATCH"]  # the real list
+        rc, out, err = self.finish(self.start(["status", "--json"], env=env))
+        self.assertEqual(rc, 0, err)
+        found = [cases[b["pid"] - 900001] for b in json.loads(out)["outside"]]
+        self.assertEqual(found, yes)
 
 
 class CodeChanges(Base):
@@ -1029,8 +1051,13 @@ class Estimates(Base):
             self.assertEqual(self.finish(self.run_job("true"))[0], 0)
         (durations,) = self.state()["history"].values()
         self.assertEqual(len(durations), 3)
-        m = load_module()
-        self.assertEqual(m.KEEP_DURATIONS, 10)
+
+    def test_only_the_last_ten_durations_are_kept(self):
+        key = json.dumps(["proj", ["true"]])
+        self.seed_state(history={key: list(range(100, 110))})
+        self.assertEqual(self.finish(self.run_job("true"))[0], 0)
+        durations = self.state()["history"][key]
+        self.assertEqual((len(durations), durations[0]), (10, 101))
 
     def test_overrunning_job_makes_estimate_unknown(self):
         gate, cmd = self.gate("hold")
@@ -1042,6 +1069,152 @@ class Estimates(Base):
         time.sleep(0.2)
         self.assertIn("expected start: unknown", self.waiting_line(self.status()))
         self.open_gate(gate)
+
+
+class CommandLine(Base):
+    def test_help_goes_to_stdout_and_a_wrong_command_to_stderr(self):
+        for flag in ("-h", "--help", "help"):
+            rc, out, err = self.finish(self.start([flag]))
+            self.assertEqual((rc, err), (0, ""), flag)
+            self.assertIn("macq run -- <command>", out)
+        for args in ([], ["bogus"], ["run"], ["run", "--"]):
+            rc, out, err = self.finish(self.start(args))
+            self.assertEqual((rc, out), (2, ""), args)
+            self.assertIn("macq run -- <command>", err)
+
+    def test_a_file_that_cannot_be_executed_is_126(self):
+        path = os.path.join(self.tmp, "plain")
+        open(path, "w").close()
+        rc, _, err = self.finish(self.run_job(path))
+        self.assertEqual(rc, 126, err)
+        self.assertEqual(self.state()["recent"][-1]["outcome"], "failed")
+
+    def test_a_nested_command_that_cannot_start_says_why(self):
+        path = os.path.join(self.tmp, "plain")
+        open(path, "w").close()
+        for command, code in (("macqtest-no-such-command", 127), (path, 126)):
+            rc, _, err = self.finish(self.run_job(*MACQ, "run", "--", command))
+            self.assertEqual(rc, code, err)
+            self.assertIn("macq: %s: " % command, err)
+
+    def test_arguments_and_input_reach_the_command_untouched(self):
+        args = ["a b", "", "caf\u00e9 \u2603", "quote\"d", "--", "--next"]
+        rc, out, err = self.finish(self.run_job("printf", "[%s]", *args))
+        self.assertEqual((rc, out), (0, "".join("[%s]" % a for a in args)), err)
+        p = self.run_job("cat", stdin=subprocess.PIPE)
+        out, err = p.communicate("typed\n", timeout=60)
+        self.assertEqual((p.returncode, out), (0, "typed\n"), err)
+
+
+class Signals(Base):
+    def looping(self, on_signal, signame):
+        ready = os.path.join(self.tmp, "ready")
+        body = (f"trap '{on_signal}' {signame}; echo > '{ready}'; "
+                f"while [ -d '{self.tmp}' ] && [ ! -e '{self.tmp}/go' ]; do sleep 0.02; done")
+        return ready, ["sh", "-c", body]
+
+    def test_an_interrupt_sent_to_macq_alone_is_passed_on(self):
+        ready, cmd = self.looping("exit 0", "INT")
+        p = self.run_job(*cmd, start_new_session=True)
+        wait_for(lambda: os.path.exists(ready), what="command")
+        p.send_signal(signal.SIGINT)
+        self.assertEqual(self.finish(p)[0], 128 + signal.SIGINT)  # though the command said 0
+        self.assertEqual(self.state()["recent"][-1]["outcome"], "stopped")
+
+    def test_ctrl_c_in_a_terminal_reaches_the_command_once(self):
+        log = os.path.join(self.tmp, "log")
+        ready, cmd = self.looping(f"echo x >> \"{log}\"", "INT")
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.chdir(self.work)
+            os.execve(MACQ[0], MACQ + ["run", "--"] + cmd, self.env)
+        try:
+            wait_for(lambda: os.path.exists(ready), what="command")
+            os.write(terminal, b"\x03")
+            wait_for(lambda: os.path.exists(log), what="interrupt")
+            time.sleep(0.7)
+            open(os.path.join(self.tmp, "go"), "w").close()
+            with contextlib.suppress(OSError):
+                while os.read(terminal, 1024):
+                    pass
+        finally:
+            os.close(terminal)
+        status = os.waitpid(pid, 0)[1]
+        self.assertEqual(os.WEXITSTATUS(status), 128 + signal.SIGINT)
+        with open(log) as f:
+            self.assertEqual(f.read(), "x\n")
+
+    def test_a_signal_the_caller_ignored_stays_ignored(self):
+        previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as nohup does
+        try:
+            gate, cmd = self.gate()
+            p = self.run_job(*cmd)
+        finally:
+            signal.signal(signal.SIGHUP, previous)
+        wait_for(lambda: self.running() and self.running()[0].get("child_pid"), what="child")
+        child = self.running()[0]["child_pid"]
+        p.send_signal(signal.SIGHUP)
+        os.kill(child, signal.SIGHUP)  # our own command: it inherited the ignore
+        time.sleep(0.3)
+        self.assertIsNone(p.poll())
+        self.open_gate(gate)
+        self.assertEqual(self.finish(p)[0], 0)
+
+
+class NoProcessList(Base):
+    def broken(self, match="*"):
+        flag = os.path.join(self.tmp, "broken")
+        return flag, self.fake_ps(
+            f'[ -e "{flag}" ] && case "$*" in {match}) echo no >&2; exit 2;; esac')
+
+    def test_cannot_join_without_it(self):
+        flag, env = self.broken()
+        open(flag, "w").close()
+        rc, out, err = self.finish(self.run_job("echo", "hi", env=env))
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("cannot read the process list", err)
+
+    def test_nothing_starts_until_outside_builds_can_be_seen(self):
+        flag, env = self.broken("*-axww*")
+        open(flag, "w").close()
+        p = self.run_job("echo", "hi", env=env)
+        time.sleep(0.8)
+        self.assertIsNone(p.poll())
+        rc, out, _ = self.finish(self.start(["status"], env=env))
+        self.assertIn("Running: unknown (could not list processes)", out)
+        rc, out, _ = self.finish(self.start(["status", "--json"], env=env))
+        self.assertIsNone(json.loads(out)["outside"])
+        os.remove(flag)
+        rc, out, err = self.finish(p)
+        self.assertEqual((rc, out.strip()), (0, "hi"), err)
+        self.assertIn("cannot list processes; not starting until I can", err)
+
+
+class StateFile(Base):
+    """The file is shared by every copy of macq on the Mac, old and new."""
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.work, "-c", "user.name=t", "-c", "user.email=t@t",
+                        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                       check=True, capture_output=True)
+
+    def test_history_keys_are_written_as_earlier_versions_wrote_them(self):
+        args = ["echo", "caf\u00e9 \U0001F600", "a\tb\n\"c\"\\d\x7f\x01/e"]
+        self.assertEqual(self.finish(self.run_job(*args))[0], 0)
+        self.assertEqual(list(self.state()["history"]), [json.dumps(["proj", args])])
+
+    def test_the_folder_of_the_checkout_is_left_out_of_history_keys(self):
+        self.git("init", "-q")
+        top = os.path.realpath(self.work)
+        self.assertEqual(self.finish(self.run_job("echo", top + "/x"))[0], 0)
+        self.assertEqual(list(self.state()["history"]), [json.dumps(["proj", ["echo", "./x"]])])
+
+    def test_what_it_does_not_understand_is_kept(self):
+        self.seed_state(future={"a": [1.5, None, True]}, history={"z": [1], "a": [2]})
+        self.assertEqual(self.finish(self.run_job("true"))[0], 0)
+        state = self.state()
+        self.assertEqual(state["future"], {"a": [1.5, None, True]})
+        self.assertEqual(list(state["history"])[:2], ["z", "a"])
 
 
 if __name__ == "__main__":
