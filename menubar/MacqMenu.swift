@@ -90,6 +90,18 @@ func fetch() -> Result<Status, FetchError> {
     return .success(status)
 }
 
+enum Action: String { case next, cancel }
+
+/// nil when macq did it, otherwise why not, in macq's words.
+func perform(_ action: Action, _ jobID: String) -> String? {
+    guard let done = runMacq([action.rawValue, jobID]) else { return "Cannot run macq at \(macqPath)" }
+    if done.code == 0 { return nil }
+    let said = String(decoding: done.err, as: UTF8.self)
+        .replacingOccurrences(of: "macq: ", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return said.isEmpty ? "macq exited with \(done.code)" : said
+}
+
 // MARK: - what to show
 
 enum Icon: String { case idle, busy, failed, error }
@@ -268,5 +280,12 @@ if arguments.first == "--render" {
     var seen = 0.0
     if arguments.count == 3, arguments[1] == "--seen" { seen = Double(arguments[2]) ?? 0 }
     print(render(present(fetch(), seen: seen)))
+    exit(0)
+}
+if arguments.first == "--act", arguments.count == 3, let action = Action(rawValue: arguments[1]) {
+    if let problem = perform(action, arguments[2]) {
+        print(problem)
+        exit(1)
+    }
     exit(0)
 }

@@ -158,5 +158,30 @@ class Status(Base):
         self.assertEqual(self.render(status, "--seen", "1001")[0], "icon: idle")
 
 
+class Actions(Base):
+    def act(self, body, *args):
+        self.script(body)
+        done_run = self.app("--act", *args)
+        return done_run.returncode, done_run.stdout.strip()
+
+    def test_action_calls_macq(self):
+        for action in ("next", "cancel"):
+            self.assertEqual(self.act('echo "$@" > "$0.args"', action, "abc123"), (0, ""))
+            with open(self.fake + ".args") as f:
+                self.assertEqual(f.read().strip(), action + " abc123")
+
+    def test_refusal_is_reported(self):
+        code, out = self.act(
+            'echo "macq: abc123 is already running; a running job is never moved" >&2; exit 1',
+            "next", "abc123")
+        self.assertEqual((code, out),
+                         (1, "abc123 is already running; a running job is never moved"))
+
+    def test_missing_macq_is_reported(self):
+        done_run = self.app("--act", "cancel", "abc123")
+        self.assertEqual((done_run.returncode, done_run.stdout.strip()),
+                         (1, "Cannot run macq at " + self.fake))
+
+
 if __name__ == "__main__":
     unittest.main()
