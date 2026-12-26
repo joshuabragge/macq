@@ -33,8 +33,9 @@ A template symbol, so it follows light and dark menu bars.
 | `macq` cannot be run or read | warning symbol; the menu says why |
 
 The time is time left when the usual duration is known and not yet passed, otherwise time
-elapsed. Whole minutes (`<1m` under a minute). In the menu the two are worded differently:
-`about 22m left`, or `4m so far`. A run outside the queue with jobs waiting shows the count.
+elapsed. Whole minutes (`<1m` under a minute). The menu says which it is:
+`4m of about 26m`, `4m so far`, or `31m so far, usually 26m`; the item's tooltip says
+`about 22m left` or `4m so far`. A run outside the queue with jobs waiting shows the count.
 
 ## Menu
     Running
