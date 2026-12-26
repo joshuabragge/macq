@@ -1,6 +1,7 @@
 // macq menu bar app. Reads `macq status --json` and never touches the queue's files.
 import AppKit
 import Foundation
+import ServiceManagement
 
 // MARK: - status from macq
 
@@ -93,7 +94,7 @@ func fetch() -> Result<Status, FetchError> {
 enum Action: String { case next, cancel }
 
 /// nil when macq did it, otherwise why not, in macq's words.
-func perform(_ action: Action, _ jobID: String) -> String? {
+func performAction(_ action: Action, _ jobID: String) -> String? {
     guard let done = runMacq([action.rawValue, jobID]) else { return "Cannot run macq at \(macqPath)" }
     if done.code == 0 { return nil }
     let said = String(decoding: done.err, as: UTF8.self)
@@ -108,10 +109,16 @@ enum Icon: String { case idle, busy, failed, error }
 
 struct Row {
     let text: String
+    /// Columns after the text: a start time, or a duration and a clock time.
+    var trailing: [String] = []
+    /// What to call the job when asking before cancelling it.
+    var name: String? = nil
     var tooltip: String? = nil
     var jobID: String? = nil
     var canMoveFront = false
     var isHeader = false
+    /// A second line about the row above it, drawn quieter.
+    var isDetail = false
 }
 
 struct Presentation {
@@ -209,17 +216,17 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
         let tip = jobTooltip(job.argv, job.cwd)
         rows.append(Row(text: "Running", isHeader: true))
         rows.append(Row(text: shortName(job.project), tooltip: tip))
-        rows.append(Row(text: "\(programLabel(job.argv)) · \(detail)", tooltip: tip))
+        rows.append(Row(text: "\(programLabel(job.argv)) · \(detail)", tooltip: tip, isDetail: true))
     }
     if queued > 0 {
         title = title.isEmpty ? "\(queued)" : "\(title) · \(queued)"
         rows.append(Row(text: "Waiting", isHeader: true))
         for job in status.waiting {
-            var text = "\(job.place)  \(shortName(job.project)) · \(programLabel(job.argv))"
-            if let wait = job.startsInSeconds {
-                text += wait < 1 ? "  now" : "  in \(span(wait))"
-            }
-            rows.append(Row(text: text, tooltip: jobTooltip(job.argv, job.cwd), jobID: job.id,
+            let name = "\(shortName(job.project)) · \(programLabel(job.argv))"
+            var trailing: [String] = []
+            if let wait = job.startsInSeconds { trailing = [wait < 1 ? "now" : "in \(span(wait))"] }
+            rows.append(Row(text: "\(job.place)  \(name)", trailing: trailing, name: name,
+                            tooltip: jobTooltip(job.argv, job.cwd), jobID: job.id,
                             canMoveFront: job.place > 1))
         }
     }
@@ -250,7 +257,8 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
         let at = clock.string(from: Date(timeIntervalSince1970: job.endedAt))
         let outcome = job.outcome.replacingOccurrences(of: "_", with: " ")
         rows.append(Row(
-            text: "\(mark) \(shortName(job.project)) · \(programLabel(job.argv))  \(ran)  \(at)",
+            text: "\(mark) \(shortName(job.project)) · \(programLabel(job.argv))",
+            trailing: [ran, at],
             tooltip: "\(outcome) — \(jobTooltip(job.argv, job.cwd))"))
     }
     let unseen = status.recent.contains { failures.contains($0.outcome) && $0.endedAt > seen }
@@ -265,12 +273,247 @@ func render(_ shown: Presentation) -> String {
     var lines = ["icon: \(shown.icon.rawValue)", "title: \(shown.title)",
                  "tooltip: \(shown.tooltip)", ""]
     for row in shown.rows {
-        var line = row.isHeader ? row.text : "  " + row.text
+        let text = ([row.text] + row.trailing).joined(separator: "  ")
+        var line = row.isHeader ? text : "  " + text
         if row.jobID != nil { line += row.canMoveFront ? " [front]" : " [front off]" }
         lines.append(line)
         if let tip = row.tooltip { lines.append("    ? " + oneLine(tip)) }
     }
     return lines.joined(separator: "\n")
+}
+
+// MARK: - menu bar
+
+final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var item: NSStatusItem!
+    private let menu = NSMenu()
+    private var latest: Result<Status, FetchError>?
+    private var drawn: [String] = []
+    private var fetching = false
+    private var again = false
+    private var isOpen = false
+    private let font = NSFont.monospacedDigitSystemFont(
+        ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .regular)
+
+    /// When the menu was last opened; failures after this mark the icon.
+    private var seen: Double {
+        get { UserDefaults.standard.double(forKey: "seen") }
+        set { UserDefaults.standard.set(newValue, forKey: "seen") }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if UserDefaults.standard.object(forKey: "seen") == nil { seen = Date().timeIntervalSince1970 }
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.font = font
+        item.button?.imagePosition = .imageLeading
+        item.button?.image = image(.idle)
+        menu.delegate = self
+        menu.autoenablesItems = false
+        item.menu = menu
+        rebuild([Row(text: "Loading…")])
+        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(timer, forMode: .common)
+        refresh()
+    }
+
+    private func refresh() {
+        if fetching { return }
+        fetching = true
+        DispatchQueue.global().async {
+            let result = fetch()
+            DispatchQueue.main.async {
+                self.fetching = false
+                self.latest = result
+                self.show()
+                if self.again {
+                    self.again = false
+                    self.refresh()
+                }
+            }
+        }
+    }
+
+    /// For after an action: a status already being read may predate it.
+    private func refreshAgain() {
+        if fetching { again = true } else { refresh() }
+    }
+
+    private func show() {
+        guard let latest else { return }
+        let shown = present(latest, seen: seen)
+        item.button?.image = image(shown.icon)
+        item.button?.appearsDisabled = shown.icon == .idle && shown.title.isEmpty
+        item.button?.title = shown.title.isEmpty ? "" : " " + shown.title
+        item.button?.toolTip = shown.tooltip
+        if !isOpen {
+            rebuild(shown.rows)
+        } else if shape(shown.rows) == drawn {
+            // same jobs in the same places: change the words, move nothing
+            for (entry, title) in zip(menu.items, titles(shown.rows)) {
+                if let title { entry.attributedTitle = title }
+            }
+            for (entry, row) in zip(menu.items, shown.rows) { entry.toolTip = row.tooltip }
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        isOpen = true
+        seen = Date().timeIntervalSince1970
+        refresh()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isOpen = false
+        // later, so the clicked item's action still finds its item
+        DispatchQueue.main.async { self.show() }
+    }
+
+    private func shape(_ rows: [Row]) -> [String] {
+        rows.map { "\($0.isHeader) \($0.jobID ?? "-") \($0.canMoveFront)" }
+    }
+
+    /// Titles with their trailing columns lined up. nil for headers, which keep their own style.
+    private func titles(_ rows: [Row]) -> [NSAttributedString?] {
+        func width(_ text: String) -> CGFloat {
+            ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        }
+        let columned = rows.filter { !$0.trailing.isEmpty }
+        let count = columned.map(\.trailing.count).max() ?? 0
+        var edge = columned.map { width($0.text) }.max() ?? 0
+        var stops: [NSTextTab] = []
+        for column in 0..<count {
+            let widest = columned.compactMap {
+                $0.trailing.count > column ? width($0.trailing[column]) : nil
+            }.max() ?? 0
+            edge += 20 + widest
+            stops.append(NSTextTab(textAlignment: .right, location: edge))
+        }
+        let style = NSMutableParagraphStyle()
+        style.tabStops = stops
+        return rows.map { row in
+            if row.isHeader { return nil }
+            return NSAttributedString(
+                string: ([row.text] + row.trailing).joined(separator: "\t"),
+                attributes: [.font: font, .paragraphStyle: style,
+                             .foregroundColor: row.isDetail ? NSColor.secondaryLabelColor
+                                                            : NSColor.labelColor])
+        }
+    }
+
+    private func rebuild(_ rows: [Row]) {
+        menu.removeAllItems()
+        for (row, title) in zip(rows, titles(rows)) {
+            let entry = NSMenuItem(title: row.text, action: nil, keyEquivalent: "")
+            if row.isHeader {
+                if #available(macOS 14.0, *) {
+                    menu.addItem(.sectionHeader(title: row.text))
+                    continue
+                }
+                entry.isEnabled = false
+            }
+            entry.attributedTitle = title
+            entry.toolTip = row.tooltip
+            if let id = row.jobID {
+                let actions = NSMenu()
+                actions.autoenablesItems = false
+                let front = command("Move to Front", #selector(moveToFront(_:)), [id])
+                front.isEnabled = row.canMoveFront
+                actions.addItem(front)
+                actions.addItem(command("Cancel Job…", #selector(cancelJob(_:)),
+                                        [id, row.name ?? row.text]))
+                entry.submenu = actions
+            }
+            menu.addItem(entry)
+        }
+        menu.addItem(.separator())
+        let login = command("Open at Login", #selector(toggleLogin), nil)
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(login)
+        menu.addItem(command("Quit", #selector(quit), nil))
+        drawn = shape(rows)
+    }
+
+    private func command(_ title: String, _ action: Selector, _ value: [String]?) -> NSMenuItem {
+        let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        entry.target = self
+        entry.representedObject = value
+        return entry
+    }
+
+    private func image(_ icon: Icon) -> NSImage? {
+        let name = icon == .error ? "exclamationmark.triangle" : "hammer"
+        guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: "macq")
+        else { return nil }
+        if icon != .failed {
+            symbol.isTemplate = true
+            return symbol
+        }
+        // a dot cut into the corner: a shape, so it reads without color
+        let marked = NSImage(size: symbol.size, flipped: false) { frame in
+            symbol.draw(in: frame)
+            let dot = NSRect(x: frame.maxX - 7, y: frame.maxY - 7, width: 7, height: 7)
+            NSGraphicsContext.current?.compositingOperation = .clear
+            NSBezierPath(ovalIn: dot.insetBy(dx: -1.5, dy: -1.5)).fill()
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: dot).fill()
+            return true
+        }
+        marked.isTemplate = true
+        marked.accessibilityDescription = "macq, a job failed"
+        return marked
+    }
+
+    @objc private func moveToFront(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? [String] else { return }
+        act(.next, value[0])
+    }
+
+    @objc private func cancelJob(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? [String] else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Cancel \(value[1])?"
+        alert.informativeText = "It leaves the queue and its command does not run."
+        alert.addButton(withTitle: "Keep")  // first, so Return keeps the job
+        alert.addButton(withTitle: "Cancel Job")
+        if alert.runModal() == .alertSecondButtonReturn { act(.cancel, value[0]) }
+    }
+
+    private func act(_ action: Action, _ jobID: String) {
+        DispatchQueue.global().async {
+            let problem = performAction(action, jobID)
+            DispatchQueue.main.async {
+                self.refreshAgain()
+                if let problem { self.tell("macq did not do that", problem) }
+            }
+        }
+    }
+
+    private func tell(_ title: String, _ detail: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.runModal()
+    }
+
+    @objc private func toggleLogin() {
+        let login = SMAppService.mainApp
+        do {
+            if login.status == .enabled {
+                try login.unregister()
+            } else {
+                try login.register()
+                if login.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            }
+        } catch {
+            tell("Open at Login did not change", error.localizedDescription)
+        }
+        show()
+    }
+
+    @objc private func quit() { NSApp.terminate(nil) }
 }
 
 // MARK: - entry
@@ -283,9 +526,15 @@ if arguments.first == "--render" {
     exit(0)
 }
 if arguments.first == "--act", arguments.count == 3, let action = Action(rawValue: arguments[1]) {
-    if let problem = perform(action, arguments[2]) {
+    if let problem = performAction(action, arguments[2]) {
         print(problem)
         exit(1)
     }
     exit(0)
 }
+
+let application = NSApplication.shared
+application.setActivationPolicy(.accessory)
+let delegate = MenuBar()
+application.delegate = delegate
+application.run()
