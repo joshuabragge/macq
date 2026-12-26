@@ -9,7 +9,7 @@ change the order of waiting jobs without opening a terminal.
 * Move a waiting job to the front, or cancel it.
 
 ## Not goals
-Notifications, a stop button for the running job, a custom panel or window, history beyond
+Notifications, a stop button for the running job, history beyond
 a few recent results. Nothing about how macq itself queues changes.
 
 ## Would count as failure
@@ -21,45 +21,27 @@ that slows the builds it is watching.
   menu, nothing else to install.
 * **SwiftBar plugin.** Quicker to write, but needs SwiftBar and gives less control.
 
-## Menu bar item
-A template symbol, so it follows light and dark menu bars.
+## Panel redesign
+The first version used a standard menu. It was replaced by a custom SwiftUI panel, which
+reverses the earlier "no custom panel" non-goal, to show progress, worktree names and
+start times, and to animate changes. The cost: keyboard and VoiceOver behavior the menu
+gave for free is now the app's job.
 
-| State | Shows |
-|---|---|
-| Idle | dimmed symbol |
-| Running | symbol and `4m` |
-| Running with jobs waiting | symbol and `4m · 2` |
-| A job failed, timed out or was lost since the menu was last opened | marked symbol |
-| `macq` cannot be run or read | warning symbol; the menu says why |
+Principle: calm technology. Color only for what needs attention; motion only to show
+what changed; nothing animates while the panel is closed or under Reduce Motion.
 
-The time is time left when the usual duration is known and not yet passed, otherwise time
-elapsed. Whole minutes (`<1m` under a minute). The menu says which it is:
-`4m of about 26m`, `4m so far`, or `31m so far, usually 26m`; the item's tooltip says
-`about 22m left` or `4m so far`. A run outside the queue with jobs waiting shows the count.
-
-## Menu
-    Running
-      <project>
-      <program> · 4m of about 26m
-    Waiting
-      1  <project> · <program>      in 22m  >   Move to Front / Cancel Job...
-    Outside the queue
-      <program> in <folder> (queue is waiting on it)
-    Recent
-      ✓ <project> · <program>       1m    12:32
-    ---
-    Open at Login
-    Quit
-
-* Sections with nothing in them are left out. With nothing running or waiting: `Nothing running`.
-* `<program>` is the script or tool name (`ci-local.sh`, `swift test`, `xcodebuild build`).
-  The full command and folder are in the tooltip.
-* No known start time: no estimate is shown.
-* Every waiting job is listed; Recent shows five, each with a symbol and a word for the outcome
-  in its tooltip.
-* `Move to Front` is disabled for the job already first. `Cancel Job...` asks to confirm,
-  naming the project and command.
-* If macq refuses (the job already started or left), show its message and refresh.
+* Menu bar: a template glyph (progress bar over two queue lines) with `4m`, `4m · 2` or
+  `31m+`; a dot for an unseen failure; a warning triangle if macq cannot be read.
+* Panel, top to bottom: when the last job starts; a notice if the queue is held or macq
+  cannot be read; the running job; waiting jobs with start times; outside builds; three
+  results (an unseen failure is never left out); Open at login and Quit.
+* Jobs are named for their worktree (`.claude/worktrees/<name>`), else their folder.
+* Waiting rows offer Run next and cancel on hover, by right-click and as VoiceOver
+  actions. Cancel confirms in place, and Return keeps the job.
+* No finish time for the whole queue: `status --json` does not say how long the last job
+  usually takes.
+* Motion: panel opens 260ms from the icon, rows reorder on a 420ms spring, hover 150ms,
+  result marks draw in 380ms, a slow light crosses the progress bar.
 
 ## How it works
 * Reads `macq status --json` (version 1). Acts with `macq next <id>` and `macq cancel <id>`.

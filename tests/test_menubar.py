@@ -88,31 +88,65 @@ class Status(Base):
     def test_idle(self):
         out = self.render(snap())
         self.assertEqual(out[:2], ["icon: idle", "title: "])
-        self.assertIn("  Nothing running", out)
+        self.assertIn("summary: Idle", out)
+        self.assertIn("Queue is clear", out)
+        self.assertIn("glyph: 0.00 0", out)
 
     def test_running_with_queue(self):
         out = self.render(snap(run_job(), [
             wait_job(1, project="Beta", argv=["swift", "test"], starts_in_seconds=1320),
             wait_job(2)]))
         self.assertEqual(out[:3], ["icon: busy", "title: 22m · 2", "tooltip: about 22m left"])
-        self.assertIn("  ci-local.sh · 4m of about 26m", out)
-        self.assertIn("  1  Beta · swift test  in 22m [front off]", out)
-        self.assertIn("  2  Alpha · ci-local.sh [front]", out)
+        self.assertIn("  alpha  ·  22m left, usually", out)
+        self.assertIn("  Alpha · ci-local.sh", out)
+        self.assertIn("  4m so far · usual run 26m", out)
+        self.assertIn("glyph: 0.15 2", out)
+        self.assertIn("  1  alpha — Beta · swift test  14:15  in 22m [front off]", out)
+        self.assertIn("  2  alpha — Alpha · ci-local.sh [front]", out)
+
+    def test_rows_are_named_for_their_worktree(self):
+        out = self.render(snap(
+            run_job(cwd="/r/app/.claude/worktrees/store-shots"),
+            [wait_job(1, cwd="/r/app/.claude/worktrees/paywall/ios"), wait_job(2, cwd=None)]))
+        self.assertIn("  store-shots  ·  22m left, usually", out)
+        self.assertIn("  1  paywall — Alpha · ci-local.sh [front off]", out)
+        self.assertIn("  2  Alpha — Alpha · ci-local.sh [front]", out)
+
+    def test_summary_says_when_the_last_job_starts(self):
+        out = self.render(snap(run_job(), [wait_job(1, starts_in_seconds=60),
+                                           wait_job(2, starts_in_seconds=1320)]))
+        self.assertIn("summary: Last starts about 14:15", out)
+        out = self.render(snap(run_job(), [wait_job(1)]))
+        self.assertIn("summary: 1 waiting", out)
+        self.assertIn("summary: Running", self.render(snap(run_job())))
 
     def test_unknown_and_overdue(self):
-        self.assertIn("title: 4m", self.render(snap(run_job(usual_seconds=None))))
+        out = self.render(snap(run_job(usual_seconds=None)))
+        self.assertIn("title: 4m", out)
+        self.assertIn("  alpha  ·  4m so far", out)
         out = self.render(snap(run_job(running_seconds=1860)))
-        self.assertIn("title: 31m", out)
-        self.assertIn("  ci-local.sh · 31m so far, usually 26m", out)
+        self.assertIn("title: 31m+", out)
+        self.assertIn("  alpha  ·  31m so far", out)
+        self.assertIn("  past the usual time · usual run 26m", out)
+        self.assertIn("glyph: 1.00 0", out)
 
     def test_outside_blocks_queue(self):
         out = self.render(snap(waiting=[wait_job(1)],
                                outside=[{"pid": 1, "name": "xcodebuild", "cwd": "/x/driver"}]))
         self.assertIn("title: 1", out)
-        self.assertIn("  xcodebuild in driver (queue is waiting on it)", out)
+        self.assertIn("Notice: Waiting on xcodebuild", out)
+        self.assertIn("  Started without macq in driver. 1 job starts when it ends.", out)
+
+    def test_outside_beside_a_running_job_is_listed(self):
+        out = self.render(snap(run_job(),
+                               outside=[{"pid": 1, "name": "xcodebuild", "cwd": "/x/driver"}]))
+        self.assertIn("Outside the queue", out)
+        self.assertIn("  xcodebuild in driver", out)
 
     def test_outside_unknown(self):
-        self.assertIn("  could not list processes", self.render(snap(outside=None)))
+        out = self.render(snap(outside=None))
+        self.assertIn("Notice: Could not list processes", out)
+        self.assertNotIn("Queue is clear", out)
 
     def test_program_labels(self):
         for argv, label in [(["env", "A=1", "scripts/ci-local.sh"], "ci-local.sh"),
@@ -120,8 +154,7 @@ class Status(Base):
                             (["bash", "-c", "echo a\necho b"], "bash"),
                             (["xcodebuild", "-scheme", "A", "build"], "xcodebuild build"),
                             (["python3", "-m", "unittest", "t"], "python3 unittest")]:
-            self.assertIn("  %s · 4m of about 26m" % label,
-                          self.render(snap(run_job(argv=argv))))
+            self.assertIn("  Alpha · %s" % label, self.render(snap(run_job(argv=argv))))
 
     def test_long_argv_tooltip(self):
         out = self.render(snap(run_job(argv=["bash", "-c", "a\n" * 1000])))
@@ -134,24 +167,26 @@ class Status(Base):
                                 ('{"version": 2}', 0, "macq status version 2 is not supported")]:
             out = self.raw(text, code)
             self.assertEqual(out[:2], ["icon: error", "title: "])
-            self.assertIn("  " + row, out)
+            self.assertIn("Notice: " + row, out)
+            self.assertNotIn("Queue is clear", out)
         os.remove(self.fake)
         out = self.app("--render").stdout.splitlines()
         self.assertEqual(out[0], "icon: error")
-        self.assertIn("  Cannot run macq at " + self.fake, out)
+        self.assertIn("Notice: Cannot run macq at " + self.fake, out)
 
-    def test_recent(self):
+    def test_recent_shows_three(self):
         out = self.render(snap(recent=[done("passed"), done("timed_out"), done("brand_new")]
-                               + [done("passed")] * 4))
-        self.assertIn("  ✓ Alpha · ci-local.sh  1m  12:32", out)
-        self.assertEqual(sum(line.startswith(("  ✓", "  ✕", "  –")) for line in out), 5)
-        self.assertTrue(any(line.startswith("    ? timed out") for line in out))
+                               + [done("passed")] * 4), "--seen", "99999")
+        self.assertIn("  ✓ alpha — Alpha  1m · 12:32", out)
+        self.assertIn("  ✕ alpha — Alpha  timed out · 12:32", out)
+        self.assertIn("  – alpha — Alpha  brand new · 12:32", out)
+        self.assertEqual(sum(line.startswith(("  ✓", "  ✕", "  –")) for line in out), 3)
 
-    def test_recent_without_a_duration(self):
-        out = self.render(snap(recent=[done("cancelled", started_at=None, ran_seconds=None),
-                                       done("lost", ran_seconds=None)]))
-        self.assertIn("  – Alpha · ci-local.sh  did not run  12:32", out)
-        self.assertIn("  ✕ Alpha · ci-local.sh  time unknown  12:32", out)
+    def test_an_unseen_failure_is_never_pushed_off(self):
+        status = snap(recent=[done("passed")] * 4 + [done("failed", project="Zed")])
+        out = self.render(status, "--seen", "0")
+        self.assertIn("  ✕ alpha — Zed  failed · 12:32", out)
+        self.assertEqual(sum(line.startswith(("  ✓", "  ✕")) for line in out), 3)
 
     def test_failure_mark_until_seen(self):
         status = snap(recent=[done("failed", ended_at=1000)])
@@ -171,16 +206,13 @@ class Status(Base):
     def test_labels_stay_one_short_line(self):
         long = "p" * 200
         out = self.render(snap(
-            run_job(project="a\nb", argv=["a\nb"]),
+            run_job(project="a\nb", argv=["a\nb"], cwd="/x/" + long),
             [wait_job(1, argv=["cd x\n" + long]), wait_job(2, argv=["bash", "/x/a\nb.sh"])],
             outside=[{"pid": 1, "name": "xcodebuild", "cwd": "/x/a\n" + long}]))
-        self.assertIn("  a b", out)
-        self.assertIn("  a b · 4m of about 26m", out)
-        self.assertIn("  2  Alpha · a b.sh [front]", out)
-        rows = [line for line in out[5:] if not line.startswith("    ? ")]
-        self.assertLess(max(map(len, rows)), 110)
-        self.assertTrue(all(line == "Running" or line == "Waiting" or line == "Outside the queue"
-                            or line.startswith("  ") for line in rows), rows)
+        self.assertIn("  a b · a b", out)
+        self.assertIn("  2  alpha — Alpha · a b.sh [front]", out)
+        rows = [line for line in out[6:] if not line.startswith("    ? ")]
+        self.assertLess(max(map(len, rows)), 120)
 
     def test_seen_is_the_time_of_the_status_shown(self):
         self.assertIn("as of: 50000", self.render(snap()))

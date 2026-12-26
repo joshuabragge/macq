@@ -140,16 +140,20 @@ the Swift compiler from Xcode or its command line tools).
 menubar/install.sh    # builds it, puts it in ~/Applications and opens it
 ```
 
-The item shows the time left on the running job, or the time so far when macq has
-no past runs to go by, then how many jobs wait: `4m · 2`. A dot on the icon means
-a job failed, timed out or was lost since you last opened the menu.
+The icon is the queue in miniature: its top bar fills as the running job goes, and
+the two lines below light up for waiting jobs. Beside it is the time left, or the
+time so far when macq has no past runs to go by (`31m+` once a job passes its
+usual time), then how many jobs wait: `4m · 2`. A dot means a job failed, timed
+out or was lost since you last opened the panel.
 
-The menu lists the running job, the waiting jobs, builds started without macq and
-the last five results. A waiting job's submenu moves it to the front or cancels
-it. Turn on **Open at Login** there to keep it after a restart.
+Click it for the panel: the running job, what is up next and when each job should
+start, builds started without macq, and the last three results. Jobs are named for
+their worktree or folder, so several runs of one script can be told apart. Point at
+a waiting job (or right-click it) to run it next or cancel it. Turn on **Open at
+login** to keep the app after a restart. Animations stop under Reduce Motion.
 
 The app runs `~/.local/bin/macq`; set `MACQ_BIN` to use another. To remove it,
-turn off Open at Login, choose Quit, and delete `~/Applications/macq menu.app`.
+turn off Open at login, choose Quit, and delete `~/Applications/macq menu.app`.
 
 ## How it behaves
 
