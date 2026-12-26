@@ -27,15 +27,19 @@ Recent:
 
 ## Install
 
-macOS 13 or later. Building needs the Swift compiler from Xcode or its command
-line tools.
+macOS 13 or later.
+
+Easiest is the signed disk image from the [v1.0 release][dmg]:
+[macq-1.0.dmg][dmg] holds the menu bar app for Apple silicon and Intel, with
+its own copy of `macq` inside.
+
+To build from source instead, you need the Swift compiler from Xcode or its
+command line tools:
 
 ```sh
 git clone https://github.com/joshuabragge/macq.git
 macq/cli/build.sh --install   # puts it in ~/.local/bin, which must be on your PATH
 ```
-
-Or install the menu bar app (below), which carries its own copy of `macq`.
 
 Coming from the Python version: install either way to replace it. Both use the
 same files in `~/.macq`, so jobs already queued or running are not disturbed, and
