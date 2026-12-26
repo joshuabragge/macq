@@ -1,0 +1,136 @@
+"""Menu bar app tests. Every test points the app at a fake macq; the real queue is never read."""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = None
+APP = None
+BINARY = None
+
+
+def setUpModule():
+    global BUILD, APP, BINARY
+    BUILD = tempfile.mkdtemp(prefix="macq-menu-build-")
+    subprocess.run(["sh", os.path.join(ROOT, "menubar", "install.sh"), "--build-only", BUILD],
+                   check=True)
+    APP = os.path.join(BUILD, "macq menu.app")
+    BINARY = os.path.join(APP, "Contents", "MacOS", "macq-menu")
+
+
+def tearDownModule():
+    shutil.rmtree(BUILD, ignore_errors=True)
+
+
+def snap(running=None, waiting=(), outside=(), recent=()):
+    return {"version": 1, "generated_at": 50000, "running": running, "waiting": list(waiting),
+            "outside": None if outside is None else list(outside), "recent": list(recent)}
+
+
+def run_job(**over):
+    job = {"id": "r" * 32, "project": "Alpha", "argv": ["scripts/ci-local.sh"], "cwd": "/x/alpha",
+           "running_seconds": 240, "usual_seconds": 1560, "owner_gone": False}
+    job.update(over)
+    return job
+
+
+def wait_job(place, **over):
+    job = {"id": "%032d" % place, "place": place, "project": "Alpha",
+           "argv": ["scripts/ci-local.sh"], "cwd": "/x/alpha", "starts_in_seconds": None}
+    job.update(over)
+    return job
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="macq-menu-test-")
+        self.fake = os.path.join(self.tmp, "macq")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def script(self, body):
+        with open(self.fake, "w") as f:
+            f.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(self.fake, 0o755)
+
+    def app(self, *args):
+        env = dict(os.environ, MACQ_BIN=self.fake, TZ="UTC")
+        return subprocess.run([BINARY] + list(args), env=env, capture_output=True, text=True,
+                              timeout=60)
+
+    def raw(self, text, code=0, args=()):
+        data = os.path.join(self.tmp, "status")
+        with open(data, "w") as f:
+            f.write(text)
+        self.script('cat "%s"; exit %d' % (data, code))
+        done = self.app("--render", *args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.splitlines()
+
+    def render(self, status, *args):
+        return self.raw(json.dumps(status), args=args)
+
+
+class Status(Base):
+    def test_idle(self):
+        out = self.render(snap())
+        self.assertEqual(out[:2], ["icon: idle", "title: "])
+        self.assertIn("  Nothing running", out)
+
+    def test_running_with_queue(self):
+        out = self.render(snap(run_job(), [
+            wait_job(1, project="Beta", argv=["swift", "test"], starts_in_seconds=1320),
+            wait_job(2)]))
+        self.assertEqual(out[:3], ["icon: busy", "title: 22m · 2", "tooltip: about 22m left"])
+        self.assertIn("  ci-local.sh · 4m of about 26m", out)
+        self.assertIn("  1  Beta · swift test  in 22m [front off]", out)
+        self.assertIn("  2  Alpha · ci-local.sh [front]", out)
+
+    def test_unknown_and_overdue(self):
+        self.assertIn("title: 4m", self.render(snap(run_job(usual_seconds=None))))
+        out = self.render(snap(run_job(running_seconds=1860)))
+        self.assertIn("title: 31m", out)
+        self.assertIn("  ci-local.sh · 31m so far, usually 26m", out)
+
+    def test_outside_blocks_queue(self):
+        out = self.render(snap(waiting=[wait_job(1)],
+                               outside=[{"pid": 1, "name": "xcodebuild", "cwd": "/x/driver"}]))
+        self.assertIn("title: 1", out)
+        self.assertIn("  xcodebuild in driver (queue is waiting on it)", out)
+
+    def test_outside_unknown(self):
+        self.assertIn("  could not list processes", self.render(snap(outside=None)))
+
+    def test_program_labels(self):
+        for argv, label in [(["env", "A=1", "scripts/ci-local.sh"], "ci-local.sh"),
+                            (["bash", "/tmp/x/job3.sh"], "job3.sh"),
+                            (["bash", "-c", "echo a\necho b"], "bash"),
+                            (["xcodebuild", "-scheme", "A", "build"], "xcodebuild build"),
+                            (["python3", "-m", "unittest", "t"], "python3 unittest")]:
+            self.assertIn("  %s · 4m of about 26m" % label,
+                          self.render(snap(run_job(argv=argv))))
+
+    def test_long_argv_tooltip(self):
+        out = self.render(snap(run_job(argv=["bash", "-c", "a\n" * 1000])))
+        tips = [line for line in out if line.startswith("    ? ")]
+        self.assertLess(len(tips[0]), 400)
+
+    def test_errors(self):
+        for text, code, row in [("usage", 2, "Cannot read macq status"),
+                                ("{not json", 0, "Cannot read macq status"),
+                                ('{"version": 2}', 0, "macq status version 2 is not supported")]:
+            out = self.raw(text, code)
+            self.assertEqual(out[:2], ["icon: error", "title: "])
+            self.assertIn("  " + row, out)
+        os.remove(self.fake)
+        out = self.app("--render").stdout.splitlines()
+        self.assertEqual(out[0], "icon: error")
+        self.assertIn("  Cannot run macq at " + self.fake, out)
+
+
+if __name__ == "__main__":
+    unittest.main()
