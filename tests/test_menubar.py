@@ -158,6 +158,33 @@ class Status(Base):
         self.assertEqual(self.render(status, "--seen", "999")[0], "icon: failed")
         self.assertEqual(self.render(status, "--seen", "1001")[0], "icon: idle")
 
+    def test_outside_build_is_not_idle(self):
+        build = [{"pid": 1, "name": "xcodebuild", "cwd": "/x/driver"}]
+        for status in (snap(outside=build), snap(waiting=[wait_job(1)], outside=build)):
+            out = self.render(status)
+            self.assertEqual(out[0], "icon: busy")
+            self.assertEqual(out[2], "tooltip: xcodebuild running outside the queue")
+
+    def test_unknown_outside_is_not_called_nothing(self):
+        self.assertEqual(self.render(snap(outside=None))[2], "tooltip: could not list processes")
+
+    def test_labels_stay_one_short_line(self):
+        long = "p" * 200
+        out = self.render(snap(
+            run_job(project="a\nb", argv=["a\nb"]),
+            [wait_job(1, argv=["cd x\n" + long]), wait_job(2, argv=["bash", "/x/a\nb.sh"])],
+            outside=[{"pid": 1, "name": "xcodebuild", "cwd": "/x/a\n" + long}]))
+        self.assertIn("  a b", out)
+        self.assertIn("  a b · 4m of about 26m", out)
+        self.assertIn("  2  Alpha · a b.sh [front]", out)
+        rows = [line for line in out[5:] if not line.startswith("    ? ")]
+        self.assertLess(max(map(len, rows)), 110)
+        self.assertTrue(all(line == "Running" or line == "Waiting" or line == "Outside the queue"
+                            or line.startswith("  ") for line in rows), rows)
+
+    def test_seen_is_the_time_of_the_status_shown(self):
+        self.assertIn("as of: 50000", self.render(snap()))
+
 
 class Actions(Base):
     def act(self, body, *args):

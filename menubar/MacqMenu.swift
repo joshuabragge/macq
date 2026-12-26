@@ -36,6 +36,7 @@ struct Status: Decodable {
         let endedAt: Double
         let ranSeconds: Double?
     }
+    let generatedAt: Double
     let recent: [Recent]
     let running: Running?
     let waiting: [Waiting]
@@ -126,6 +127,8 @@ struct Presentation {
     let title: String
     let tooltip: String
     let rows: [Row]
+    /// When macq took the status shown; failures up to then have been on screen once it is read.
+    var asOf: Double? = nil
 }
 
 /// Whole minutes, rounded down.
@@ -169,8 +172,10 @@ func oneLine(_ text: String) -> String {
     text.components(separatedBy: .newlines).joined(separator: " ")
 }
 
-func shortName(_ project: String) -> String {
-    project.count <= 40 ? project : project.prefix(39) + "…"
+/// A name fit for a menu row: one line, at most 40 characters.
+func short(_ name: String) -> String {
+    let line = oneLine(name)
+    return line.count <= 40 ? line : line.prefix(39) + "…"
 }
 
 func jobTooltip(_ argv: [String], _ cwd: String?) -> String {
@@ -215,14 +220,14 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
         if job.ownerGone == true { detail += " (owner gone)" }
         let tip = jobTooltip(job.argv, job.cwd)
         rows.append(Row(text: "Running", isHeader: true))
-        rows.append(Row(text: shortName(job.project), tooltip: tip))
-        rows.append(Row(text: "\(programLabel(job.argv)) · \(detail)", tooltip: tip, isDetail: true))
+        rows.append(Row(text: short(job.project), tooltip: tip))
+        rows.append(Row(text: "\(short(programLabel(job.argv))) · \(detail)", tooltip: tip, isDetail: true))
     }
     if queued > 0 {
         title = title.isEmpty ? "\(queued)" : "\(title) · \(queued)"
         rows.append(Row(text: "Waiting", isHeader: true))
         for job in status.waiting {
-            let name = "\(shortName(job.project)) · \(programLabel(job.argv))"
+            let name = "\(short(job.project)) · \(short(programLabel(job.argv)))"
             var trailing: [String] = []
             if let wait = job.startsInSeconds { trailing = [wait < 1 ? "now" : "in \(span(wait))"] }
             rows.append(Row(text: "\(job.place)  \(name)", trailing: trailing, name: name,
@@ -235,7 +240,8 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
         for build in outside {
             let folder = build.cwd.map { ($0 as NSString).lastPathComponent } ?? "unknown folder"
             let blocking = queued > 0 ? " (queue is waiting on it)" : ""
-            rows.append(Row(text: "\(build.name) in \(folder)\(blocking)", tooltip: build.cwd))
+            rows.append(Row(text: "\(short(build.name)) in \(short(folder))\(blocking)",
+                            tooltip: build.cwd.map(oneLine)))
         }
     } else {
         rows.append(Row(text: "Outside the queue", isHeader: true))
@@ -257,21 +263,32 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
         let at = clock.string(from: Date(timeIntervalSince1970: job.endedAt))
         let outcome = job.outcome.replacingOccurrences(of: "_", with: " ")
         rows.append(Row(
-            text: "\(mark) \(shortName(job.project)) · \(programLabel(job.argv))",
+            text: "\(mark) \(short(job.project)) · \(short(programLabel(job.argv)))",
             trailing: [ran, at],
             tooltip: "\(outcome) — \(jobTooltip(job.argv, job.cwd))"))
     }
     let unseen = status.recent.contains { failures.contains($0.outcome) && $0.endedAt > seen }
 
-    let busy = status.running != nil || queued > 0
-    return Presentation(icon: unseen ? .failed : busy ? .busy : .idle, title: title, tooltip: tooltip, rows: rows)
+    let outsideNames = status.outside?.map { short($0.name) } ?? []
+    if status.running == nil {
+        if status.outside == nil {
+            tooltip = "could not list processes"
+        } else if !outsideNames.isEmpty {
+            tooltip = "\(outsideNames.joined(separator: ", ")) running outside the queue"
+        }
+    }
+    let busy = status.running != nil || queued > 0 || !outsideNames.isEmpty
+    return Presentation(icon: unseen ? .failed : busy ? .busy : .idle, title: title, tooltip: tooltip, rows: rows,
+                        asOf: status.generatedAt)
 }
 
 // MARK: - text mode, for tests
 
 func render(_ shown: Presentation) -> String {
     var lines = ["icon: \(shown.icon.rawValue)", "title: \(shown.title)",
-                 "tooltip: \(shown.tooltip)", ""]
+                 "tooltip: \(shown.tooltip)"]
+    if let asOf = shown.asOf { lines.append("as of: \(Int(asOf))") }
+    lines.append("")
     for row in shown.rows {
         let text = ([row.text] + row.trailing).joined(separator: "  ")
         var line = row.isHeader ? text : "  " + text
@@ -289,6 +306,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private var latest: Result<Status, FetchError>?
     private var drawn: [String] = []
+    private var drawnAsOf: Double = 0
     private var fetching = false
     private var again = false
     private var isOpen = false
@@ -347,18 +365,21 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.button?.toolTip = shown.tooltip
         if !isOpen {
             rebuild(shown.rows)
+            drawnAsOf = shown.asOf ?? drawnAsOf
         } else if shape(shown.rows) == drawn {
             // same jobs in the same places: change the words, move nothing
             for (entry, title) in zip(menu.items, titles(shown.rows)) {
                 if let title { entry.attributedTitle = title }
             }
             for (entry, row) in zip(menu.items, shown.rows) { entry.toolTip = row.tooltip }
+            drawnAsOf = shown.asOf ?? drawnAsOf
+            seen = max(seen, drawnAsOf)
         }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         isOpen = true
-        seen = Date().timeIntervalSince1970
+        seen = max(seen, drawnAsOf)
         refresh()
     }
 
@@ -485,7 +506,11 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let problem = performAction(action, jobID)
             DispatchQueue.main.async {
                 self.refreshAgain()
-                if let problem { self.tell("macq did not do that", problem) }
+                guard let problem else { return }
+                // from the run loop: a modal alert inside this block would stall the refreshes
+                RunLoop.main.perform(inModes: [.common]) {
+                    self.tell("macq did not do that", problem)
+                }
             }
         }
     }
