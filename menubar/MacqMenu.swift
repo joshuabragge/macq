@@ -26,6 +26,16 @@ struct Status: Decodable {
         let name: String
         let cwd: String?
     }
+    struct Recent: Decodable {
+        let project: String
+        let argv: [String]
+        let cwd: String?
+        let outcome: String
+        let startedAt: Double?
+        let endedAt: Double
+        let ranSeconds: Double?
+    }
+    let recent: [Recent]
     let running: Running?
     let waiting: [Waiting]
     let outside: [Outside]?
@@ -216,8 +226,25 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
         rows.append(Row(text: "Nothing running"))
     }
 
+    let failures: Set = ["failed", "timed_out", "lost"]
+    let clock = DateFormatter()
+    clock.locale = Locale(identifier: "en_US_POSIX")
+    clock.dateFormat = "HH:mm"
+    if !status.recent.isEmpty { rows.append(Row(text: "Recent", isHeader: true)) }
+    for job in status.recent.prefix(5) {
+        let mark = job.outcome == "passed" ? "✓" : failures.contains(job.outcome) ? "✕" : "–"
+        let ran = job.ranSeconds.map(span)
+            ?? (job.startedAt == nil ? "did not run" : "time unknown")
+        let at = clock.string(from: Date(timeIntervalSince1970: job.endedAt))
+        let outcome = job.outcome.replacingOccurrences(of: "_", with: " ")
+        rows.append(Row(
+            text: "\(mark) \(shortName(job.project)) · \(programLabel(job.argv))  \(ran)  \(at)",
+            tooltip: "\(outcome) — \(jobTooltip(job.argv, job.cwd))"))
+    }
+    let unseen = status.recent.contains { failures.contains($0.outcome) && $0.endedAt > seen }
+
     let busy = status.running != nil || queued > 0
-    return Presentation(icon: busy ? .busy : .idle, title: title, tooltip: tooltip, rows: rows)
+    return Presentation(icon: unseen ? .failed : busy ? .busy : .idle, title: title, tooltip: tooltip, rows: rows)
 }
 
 // MARK: - text mode, for tests

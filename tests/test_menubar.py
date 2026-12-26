@@ -44,6 +44,14 @@ def wait_job(place, **over):
     return job
 
 
+def done(outcome, ended_at=45120, ran_seconds=60, **over):
+    job = {"id": "d" * 32, "project": "Alpha", "argv": ["scripts/ci-local.sh"], "cwd": "/x/alpha",
+           "outcome": outcome, "started_at": ended_at - 60, "ended_at": ended_at,
+           "ran_seconds": ran_seconds}
+    job.update(over)
+    return job
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="macq-menu-test-")
@@ -130,6 +138,24 @@ class Status(Base):
         out = self.app("--render").stdout.splitlines()
         self.assertEqual(out[0], "icon: error")
         self.assertIn("  Cannot run macq at " + self.fake, out)
+
+    def test_recent(self):
+        out = self.render(snap(recent=[done("passed"), done("timed_out"), done("brand_new")]
+                               + [done("passed")] * 4))
+        self.assertIn("  ✓ Alpha · ci-local.sh  1m  12:32", out)
+        self.assertEqual(sum(line.startswith(("  ✓", "  ✕", "  –")) for line in out), 5)
+        self.assertTrue(any(line.startswith("    ? timed out") for line in out))
+
+    def test_recent_without_a_duration(self):
+        out = self.render(snap(recent=[done("cancelled", started_at=None, ran_seconds=None),
+                                       done("lost", ran_seconds=None)]))
+        self.assertIn("  – Alpha · ci-local.sh  did not run  12:32", out)
+        self.assertIn("  ✕ Alpha · ci-local.sh  time unknown  12:32", out)
+
+    def test_failure_mark_until_seen(self):
+        status = snap(recent=[done("failed", ended_at=1000)])
+        self.assertEqual(self.render(status, "--seen", "999")[0], "icon: failed")
+        self.assertEqual(self.render(status, "--seen", "1001")[0], "icon: idle")
 
 
 if __name__ == "__main__":
