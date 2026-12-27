@@ -59,12 +59,18 @@ function badgeFor(
   if (!queue || !cwd) return null;
   const runningMine = queue.running && isMine(queue.running.cwd, cwd);
   const waitingMine = queue.waiting.filter((job) => isMine(job.cwd, cwd));
-  if (runningMine && waitingMine.length > 0) {
-    const first = waitingMine[0];
-    const eta = first.startsInSeconds != null ? ` · ~${prettySpan(first.startsInSeconds)}` : "";
-    return { icon: waitingIcon, label: `#${first.place}${eta}`, tone: "warning" };
+  const eta = (job: Queue["waiting"][number]) =>
+    job.startsInSeconds != null ? ` · ~${prettySpan(job.startsInSeconds)}` : "";
+  // Queued jobs always lead with their rank; a missing estimate is left out, never faked.
+  const queued = (first: Queue["waiting"][number], tone: "info" | "warning"): Badge =>
+    ({ icon: waitingIcon, label: `#${first.place}${eta(first)}`, tone });
+  // Blocked behind another workspace's running job: the one state worth flagging.
+  if (waitingMine.length > 0 && queue.running && !runningMine) {
+    return queued(waitingMine[0], "warning");
   }
   if (runningMine && queue.running) {
+    // More of ours queued behind our own running job: normal pipeline, not a warning.
+    if (waitingMine.length > 0) return queued(waitingMine[0], "info");
     const left =
       queue.running.usualSeconds != null
         ? Math.max(queue.running.usualSeconds - queue.running.seconds, 0)
@@ -75,11 +81,7 @@ function badgeFor(
       tone: "info",
     };
   }
-  if (waitingMine.length > 0) {
-    const first = waitingMine[0];
-    const eta = first.startsInSeconds != null ? ` · ~${prettySpan(first.startsInSeconds)}` : "";
-    return { icon: waitingIcon, label: `#${first.place}${eta}`, tone: "info" };
-  }
+  if (waitingMine.length > 0) return queued(waitingMine[0], "info");
   return null;
 }
 
