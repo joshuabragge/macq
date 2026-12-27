@@ -101,6 +101,7 @@ func run(_ command: [[CChar]], ahead: Bool, limit requested: Int?) -> Int {
         ("argv", .array(argv.map { .string($0) })), ("key", .string(key)),
         ("commit", JSON(code.commit)), ("dirty", JSON(code.dirty)),
         ("joined_at", .double(now())), ("limit", .int(limit)),
+        ("session", JSON(environmentValue("OPENCODE_SESSION_ID"))),
     ])
     watchSignals()
     defer { withState { state in state.jobs = state.jobs.filter { $0.id != job.id } } }

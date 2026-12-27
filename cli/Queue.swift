@@ -130,7 +130,7 @@ struct State {
         let ended = now()
         let started = job["started_at"]?.number
         var entry = Object()
-        for name in ["id", "project", "argv", "cwd", "joined_at"] { entry[name] = job[name] ?? .null }
+        for name in ["id", "project", "argv", "cwd", "joined_at", "session"] { entry[name] = job[name] ?? .null }
         entry["commit"] = job["start_commit"] ?? job["commit"] ?? .null
         entry["dirty"] = job["start_dirty"] ?? job["dirty"] ?? .null
         entry["outcome"] = .string(outcome)
