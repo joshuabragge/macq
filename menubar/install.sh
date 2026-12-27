@@ -8,8 +8,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 compile() {  # <arch> <file>
   swiftc -O -swift-version 5 -target "$1-apple-macosx13.0" -o "$2" \
-    "$here/CommandLineTool.swift" "$here/Status.swift" "$here/Model.swift" \
-    "$here/Panel.swift" "$here/main.swift"
+    "$here/CommandLineTool.swift" "$here/Settings.swift" "$here/Status.swift" \
+    "$here/Model.swift" "$here/Panel.swift" "$here/main.swift"
 }
 
 build() {

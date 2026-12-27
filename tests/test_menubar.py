@@ -214,8 +214,75 @@ class Status(Base):
         rows = [line for line in out[6:] if not line.startswith("    ? ")]
         self.assertLess(max(map(len, rows)), 120)
 
+    def test_an_old_status_says_when_it_was_read(self):
+        def header(now):
+            return [line for line in self.render(snap(), "--now", str(now))
+                    if line.startswith("header: ")]
+        self.assertEqual(header(50020), [])  # two checks apart is normal
+        self.assertEqual(header(50021), ["header: Checked 13:53"])
+
     def test_seen_is_the_time_of_the_status_shown(self):
         self.assertIn("as of: 50000", self.render(snap()))
+
+
+class Announcements(Base):
+    """Which results get a banner. `through` is the end time of the newest result already handled."""
+
+    def announce(self, recent, choice, through=None):
+        data = os.path.join(self.tmp, "status")
+        with open(data, "w") as f:
+            json.dump(snap(recent=recent), f)
+        self.script('cat "%s"' % data)
+        args = ["--announce", choice] + ([] if through is None else [str(through)])
+        done_run = self.app(*args)
+        self.assertEqual(done_run.returncode, 0, done_run.stderr)
+        lines = done_run.stdout.splitlines()
+        return lines[1:], int(lines[0].split()[1])
+
+    def test_every_new_result_gets_a_banner_oldest_first(self):
+        recent = [done("failed", 3000, cwd="/x/c"), done("lost", 2000, cwd="/x/b"),
+                  done("timed_out", 1000, cwd="/x/a")]  # newest first, as macq sends them
+        banners, through = self.announce(recent, "failures", 500)
+        self.assertEqual([b.split(" | ")[0] for b in banners],
+                         ["a: timed out", "b: lost", "c: failed"])
+        self.assertEqual(through, 3000)
+
+    def test_all_includes_failures(self):
+        recent = [done("passed", 2000), done("failed", 1000)]
+        banners, _ = self.announce(recent, "all", 500)
+        self.assertEqual([b.split(" | ")[0] for b in banners], ["alpha: failed", "alpha: passed"])
+
+    def test_failures_leaves_out_the_rest(self):
+        recent = [done("passed", 3000), done("cancelled", 2000), done("failed", 1000)]
+        banners, _ = self.announce(recent, "failures", 500)
+        self.assertEqual([b.split(" | ")[0] for b in banners], ["alpha: failed"])
+
+    def test_a_result_the_choice_left_out_is_not_announced_later(self):
+        recent = [done("passed", 2000)]
+        banners, through = self.announce(recent, "failures", 500)
+        self.assertEqual((banners, through), ([], 2000))
+        self.assertEqual(self.announce(recent, "all", through), ([], 2000))
+
+    def test_off_says_nothing_but_keeps_up(self):
+        self.assertEqual(self.announce([done("failed", 2000)], "off", 500), ([], 2000))
+
+    def test_the_first_look_is_silent(self):
+        recent = [done("failed", 2000), done("passed", 1000)]
+        self.assertEqual(self.announce(recent, "all"), ([], 2000))
+        self.assertEqual(self.announce([], "all"), ([], 0))
+
+    def test_an_older_status_does_not_move_the_mark_back(self):
+        self.assertEqual(self.announce([done("failed", 2000)], "all", 2500), ([], 2500))
+
+    def test_banner_text_is_the_panel_names_not_the_command(self):
+        job = done("failed", 1000, cwd="/r/app/.claude/worktrees/paywall", project="App",
+                   argv=["xcodebuild", "-scheme", "Secret", "test"])
+        banners, _ = self.announce([job], "failures", 500)
+        self.assertEqual(banners, ["paywall: failed | App · xcodebuild test | sound"])
+
+    def test_only_failures_make_a_sound(self):
+        banners, _ = self.announce([done("passed", 1000)], "all", 500)
+        self.assertEqual(banners, ["alpha: passed | Alpha · ci-local.sh | silent"])
 
 
 class Actions(Base):

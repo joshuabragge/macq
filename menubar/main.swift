@@ -2,6 +2,7 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import UserNotifications
 
 /// A borderless window that still takes the keyboard.
 final class PanelWindow: NSPanel {
@@ -22,6 +23,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var latest: Result<Status, FetchError>?
     private var fetching = false
     private var again = false
+    /// The end of the newest result handled; nil until the first status, so a quit replays nothing.
+    private var announcedThrough: Double?
     private var outsideClicks: Any?
     /// `seen` as it was when the panel opened, so what was new stays listed while it is read.
     private var seenAtOpen: Double = 0
@@ -42,6 +45,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.target = self
         item.button?.action = #selector(toggle)
         makePanel()
+        UNUserNotificationCenter.current().delegate = self
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer, forMode: .common)
         refresh()
@@ -67,6 +71,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSPasteboard.general.setString(agentInstructions, forType: .string)
             self?.state.copied = true
         }
+        state.setNotify = { [weak self] in self?.setNotify($0) }
         panel.contentView = FirstClickView(rootView: PanelRoot(state: state))
     }
 
@@ -80,6 +85,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async {
                 self.fetching = false
                 self.latest = result
+                if case .success(let status) = result { self.announce(status) }
                 self.show()
                 if self.again {
                     self.again = false
@@ -135,6 +141,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else { state.toolInstalled = false }
         state.askingReplace = false
         state.copied = false
+        state.showingSettings = false
+        state.notify = AppSettings.notify
         state.isOpen = true
         show()
         panel.makeKeyAndOrderFront(nil)
@@ -198,15 +206,83 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         state.loginOn = login.status == .enabled
     }
+
+    // MARK: notifications
+
+    private func announce(_ status: Status) {
+        let found = announcements(status, AppSettings.notify, through: announcedThrough)
+        announcedThrough = found.through
+        for banner in found.banners {
+            let content = UNMutableNotificationContent()
+            content.title = banner.title
+            content.body = banner.body
+            if banner.sound { content.sound = .default }
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: banner.id, content: content, trigger: nil))
+        }
+    }
+
+    /// Asks macOS for permission the first time; a refusal turns the choice back off.
+    private func setNotify(_ choice: Notify) {
+        // turned on: only what ends from now, not what ended since the last check
+        if AppSettings.notify == .off {
+            announcedThrough = announcedThrough.map { max($0, Date().timeIntervalSince1970) }
+        }
+        AppSettings.notify = choice
+        state.notify = choice
+        state.problem = nil
+        guard choice != .off else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) {
+            [weak self] granted, _ in
+            DispatchQueue.main.async {
+                guard let self, !granted else { return }
+                AppSettings.notify = .off
+                self.state.notify = .off
+                self.state.problem =
+                    "macq menu cannot show notifications; allow them for it in System Settings › Notifications."
+            }
+        }
+    }
+}
+
+extension MenuBar: UNUserNotificationCenterDelegate {
+    /// So a banner shows even while the app counts as in front.
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler:
+                                @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    /// Clicking a banner opens the panel.
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            DispatchQueue.main.async { if !self.state.isOpen { self.open() } }
+        }
+        completionHandler()
+    }
 }
 
 // MARK: - entry
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments.first == "--render" {
-    var seen = 0.0
-    if arguments.count == 3, arguments[1] == "--seen" { seen = Double(arguments[2]) ?? 0 }
-    print(render(present(fetch(), seen: seen)))
+    func value(_ flag: String) -> Double? {
+        arguments.firstIndex(of: flag).flatMap { $0 + 1 < arguments.count ? Double(arguments[$0 + 1]) : nil }
+    }
+    print(render(present(fetch(), seen: value("--seen") ?? 0), now: value("--now")))
+    exit(0)
+}
+if arguments.first == "--announce", arguments.count >= 2, let notify = Notify(rawValue: arguments[1]) {
+    guard case .success(let status) = fetch() else { exit(1) }
+    let found = announcements(status, notify,
+                              through: arguments.count > 2 ? Double(arguments[2]) : nil)
+    print("through: \(Int(found.through))")
+    for banner in found.banners {
+        print("\(banner.title) | \(banner.body) | \(banner.sound ? "sound" : "silent")")
+    }
     exit(0)
 }
 if arguments.first == "--act", arguments.count == 3, let action = Action(rawValue: arguments[1]) {

@@ -23,12 +23,15 @@ final class PanelState: ObservableObject {
     @Published var toolInstalled = false
     @Published var askingReplace = false
     @Published var copied = false
+    @Published var showingSettings = false
+    @Published var notify = Notify.off
     var installTool: (_ replace: Bool) -> Void = { _ in }
     var copyInstructions: () -> Void = {}
     var moveToFront: (String) -> Void = { _ in }
     var cancel: (String) -> Void = { _ in }
     var toggleLogin: () -> Void = {}
     var quit: () -> Void = {}
+    var setNotify: (Notify) -> Void = { _ in }
 }
 
 // MARK: - colours
@@ -119,6 +122,13 @@ struct PanelView: View {
             Text("macq").font(.system(size: 13, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             Spacer()
+            // ticks while the panel is open, so the note appears even if no new status does
+            TimelineView(.periodic(from: .now, by: 5)) { tick in
+                if let note = staleNote(asOf: shown.asOf, now: tick.date.timeIntervalSince1970) {
+                    Text(note).font(.system(size: 12).monospacedDigit()).foregroundColor(Ink.dim)
+                }
+            }
+            .fixedSize()
             Text(shown.summary).font(.system(size: 12).monospacedDigit()).foregroundColor(Ink.dim)
         }
         .padding(.horizontal, 16)
@@ -196,12 +206,11 @@ struct PanelView: View {
     private var footer: some View {
         VStack(spacing: 0) {
             Rectangle().fill(Ink.edge).frame(height: 1)
-            if state.askingReplace { replaceTool } else { tool }
+            if state.showingSettings { settings }
             HStack {
-                Button(action: state.toggleLogin) {
-                    Text(state.loginOn ? "✓ Open at login" : "Open at login")
+                Button(state.showingSettings ? "Hide settings" : "Settings") {
+                    state.showingSettings.toggle()
                 }
-                .accessibilityAddTraits(state.loginOn ? .isSelected : [])
                 Spacer()
                 Button("Quit", action: state.quit)
             }
@@ -210,6 +219,39 @@ struct PanelView: View {
             .padding(.vertical, 4)
         }
         .padding(.top, 8)
+    }
+
+    /// What is set once and left alone. Chips, not switches, so the choice is written out.
+    private var settings: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Notifications").font(.system(size: 12))
+                Spacer(minLength: 0)
+                ForEach(Notify.allCases, id: \.self) { choice in
+                    let chosen = state.notify == choice
+                    Button((chosen ? "✓ " : "") + choice.rawValue.capitalized) {
+                        state.setNotify(choice)
+                    }
+                    .buttonStyle(ChipButton())
+                    .accessibilityAddTraits(chosen ? .isSelected : [])
+                }
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 8)
+            .padding(.top, 8)
+            HStack {
+                Button(action: state.toggleLogin) {
+                    Text(state.loginOn ? "✓ Open at login" : "Open at login")
+                }
+                .accessibilityAddTraits(state.loginOn ? .isSelected : [])
+                Spacer()
+            }
+            .buttonStyle(QuietButton())
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
+            if state.askingReplace { replaceTool } else { tool }
+            Rectangle().fill(Ink.edge).frame(height: 1).padding(.top, 6)
+        }
     }
 
     /// The command for shells and agents, and what to tell an agent about it.
