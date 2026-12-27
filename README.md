@@ -29,8 +29,8 @@ Recent:
 
 macOS 13 or later.
 
-Easiest is the signed disk image from the [v1.0 release][dmg]:
-[macq-1.0.dmg][dmg] holds the menu bar app for Apple silicon and Intel, with
+Easiest is the signed disk image from the [v1.1 release](https://github.com/joshuabragge/macq/releases/tag/v1.1):
+[macq-1.1.dmg](https://github.com/joshuabragge/macq/releases/download/v1.1/macq-1.1.dmg) holds the menu bar app for Apple silicon and Intel, with
 its own copy of `macq` inside.
 
 To build from source instead, you need the Swift compiler from Xcode or its
@@ -191,8 +191,8 @@ xcrun notarytool store-credentials macq --apple-id <Apple ID> --team-id <team ID
 Then:
 
 ```sh
-./release.sh 1.0              # dist/macq-1.0.dmg, signed, notarized and stapled
-./release.sh --unsigned 1.0   # to try the build without a certificate
+./release.sh 1.1              # dist/macq-1.1.dmg, signed, notarized and stapled
+./release.sh --unsigned 1.1   # to try the build without a certificate
 ```
 
 The image holds the app for Apple silicon and Intel. macOS asks for your
