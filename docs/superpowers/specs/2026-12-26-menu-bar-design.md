@@ -9,8 +9,17 @@ change the order of waiting jobs without opening a terminal.
 * Move a waiting job to the front, or cancel it.
 
 ## Not goals
-Notifications, a stop button for the running job, history beyond
-a few recent results. Nothing about how macq itself queues changes.
+A stop button for the running job, history beyond a few recent results, a setting for how
+often the queue is checked, and pausing the checks. Nothing about how macq itself queues changes.
+
+## Notifications
+First a non-goal, now in: people start a job and work elsewhere, where the icon can be off
+screen. To stay calm they are off until chosen, one choice (Off, Failures, All), and never
+replay: what ended before launch or before turning them on is not announced.
+
+There is no Pause or check interval. A paused icon would keep showing an old time as if it
+were current, and the interval is not something a person has a reason to tune. Turning
+notifications off, or macOS Focus, covers quiet.
 
 ## Would count as failure
 A guessed time shown as fact, a menu bar item that is wide or constantly changing, or an app
@@ -34,7 +43,9 @@ what changed; nothing animates while the panel is closed or under Reduce Motion.
   `31m+`; a dot for an unseen failure; a warning triangle if macq cannot be read.
 * Panel, top to bottom: when the last job starts; a notice if the queue is held or macq
   cannot be read; the running job; waiting jobs with start times; outside builds; three
-  results (an unseen failure is never left out); Open at login and Quit.
+  results (an unseen failure is never left out); Settings and Quit. Settings holds what is
+  set once: notifications, Open at login, the command line tool and agent instructions.
+  The header says when the status was read once it is over 20s old.
 * Jobs are named for their worktree (`.claude/worktrees/<name>`), else their folder.
 * Waiting rows offer Run next and cancel on hover, by right-click and as VoiceOver
   actions. Cancel confirms in place, and Return keeps the job.

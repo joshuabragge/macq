@@ -24,21 +24,14 @@ final class PanelState: ObservableObject {
     @Published var askingReplace = false
     @Published var copied = false
     @Published var showingSettings = false
-    @Published var paused = false
-    @Published var notifyFailures = false
-    @Published var notifyFinish = false
-    @Published var pollSeconds = 10.0
+    @Published var notify = Notify.off
     var installTool: (_ replace: Bool) -> Void = { _ in }
     var copyInstructions: () -> Void = {}
     var moveToFront: (String) -> Void = { _ in }
     var cancel: (String) -> Void = { _ in }
     var toggleLogin: () -> Void = {}
     var quit: () -> Void = {}
-    var checkNow: () -> Void = {}
-    var setPaused: (Bool) -> Void = { _ in }
-    var setNotifyFailures: (Bool) -> Void = { _ in }
-    var setNotifyFinish: (Bool) -> Void = { _ in }
-    var setPollSeconds: (Double) -> Void = { _ in }
+    var setNotify: (Notify) -> Void = { _ in }
 }
 
 // MARK: - colours
@@ -61,7 +54,6 @@ private enum Ink {
     static let accent = pair(0x0a6ae0, 0x4c9dff)
     static let button = pair(0xe4e6eb, 0x383c45)
     static let danger = pair(0xb83a14, 0xb83a14)
-    static let warn = pair(0x8a6d1f, 0xffd479)
     static let fail = pair(0xa93410, 0xff9a75)
     static let failGround = pair(0xfbe9e3, 0x3a2620)
     static let warnGround = pair(0xfdf1d8, 0x3a3120)
@@ -129,21 +121,14 @@ struct PanelView: View {
         HStack(alignment: .firstTextBaseline) {
             Text("macq").font(.system(size: 13, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
-            if state.paused {
-                Text("Paused")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(Ink.warn)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Ink.warnGround))
-                    .accessibilityLabel("Checking is paused")
-            }
             Spacer()
-            if let checked = shown.asOf, !state.isOpen || Date().timeIntervalSince1970 - checked > 20 {
-                Text("Checked \(clockTime(checked))")
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundColor(Ink.dim)
+            // ticks while the panel is open, so the note appears even if no new status does
+            TimelineView(.periodic(from: .now, by: 5)) { tick in
+                if let note = staleNote(asOf: shown.asOf, now: tick.date.timeIntervalSince1970) {
+                    Text(note).font(.system(size: 12).monospacedDigit()).foregroundColor(Ink.dim)
+                }
             }
+            .fixedSize()
             Text(shown.summary).font(.system(size: 12).monospacedDigit()).foregroundColor(Ink.dim)
         }
         .padding(.horizontal, 16)
@@ -221,24 +206,12 @@ struct PanelView: View {
     private var footer: some View {
         VStack(spacing: 0) {
             Rectangle().fill(Ink.edge).frame(height: 1)
-            if state.showingSettings {
-                settings
-                Rectangle().fill(Ink.edge).frame(height: 1)
-            } else if state.askingReplace {
-                replaceTool
-            } else {
-                tool
-            }
+            if state.showingSettings { settings }
             HStack {
-                Button(action: state.toggleLogin) {
-                    Text(state.loginOn ? "✓ Open at login" : "Open at login")
-                }
-                .accessibilityAddTraits(state.loginOn ? .isSelected : [])
-                Spacer()
-                Button("Check now") { state.checkNow() }
                 Button(state.showingSettings ? "Hide settings" : "Settings") {
                     state.showingSettings.toggle()
                 }
+                Spacer()
                 Button("Quit", action: state.quit)
             }
             .buttonStyle(QuietButton())
@@ -248,48 +221,37 @@ struct PanelView: View {
         .padding(.top, 8)
     }
 
-    /// How often to check, pausing, and what ends a job should be announced. Chips, not switches,
-    /// so every state is written out and nothing depends on a system control's look.
+    /// What is set once and left alone. Chips, not switches, so the choice is written out.
     private var settings: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Check every").font(.system(size: 12))
-                HStack(spacing: 6) {
-                    ForEach([5.0, 10.0, 30.0], id: \.self) { seconds in
-                        Button(state.pollSeconds == seconds ? "✓ \(Int(seconds))s" : "\(Int(seconds))s") {
-                            state.setPollSeconds(seconds)
-                        }
-                        .buttonStyle(ChipButton())
-                        .accessibilityAddTraits(state.pollSeconds == seconds ? .isSelected : [])
-                    }
-                    Spacer(minLength: 0)
-                    Button(state.paused ? "▶ Resume" : "❚❚ Pause") {
-                        state.setPaused(!state.paused)
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Notifications").font(.system(size: 12))
+                Spacer(minLength: 0)
+                ForEach(Notify.allCases, id: \.self) { choice in
+                    let chosen = state.notify == choice
+                    Button((chosen ? "✓ " : "") + choice.rawValue.capitalized) {
+                        state.setNotify(choice)
                     }
                     .buttonStyle(ChipButton())
-                    .accessibilityLabel(state.paused ? "Resume checking" : "Pause checking")
+                    .accessibilityAddTraits(chosen ? .isSelected : [])
                 }
             }
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Notify when a job").font(.system(size: 12))
-                HStack(spacing: 6) {
-                    Button(state.notifyFailures ? "✓ fails" : "fails") {
-                        state.setNotifyFailures(!state.notifyFailures)
-                    }
-                    .buttonStyle(ChipButton())
-                    .accessibilityAddTraits(state.notifyFailures ? .isSelected : [])
-                    Button(state.notifyFinish ? "✓ finishes" : "finishes") {
-                        state.setNotifyFinish(!state.notifyFinish)
-                    }
-                    .buttonStyle(ChipButton())
-                    .accessibilityAddTraits(state.notifyFinish ? .isSelected : [])
-                    Spacer(minLength: 0)
+            .padding(.leading, 16)
+            .padding(.trailing, 8)
+            .padding(.top, 8)
+            HStack {
+                Button(action: state.toggleLogin) {
+                    Text(state.loginOn ? "✓ Open at login" : "Open at login")
                 }
+                .accessibilityAddTraits(state.loginOn ? .isSelected : [])
+                Spacer()
             }
+            .buttonStyle(QuietButton())
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
+            if state.askingReplace { replaceTool } else { tool }
+            Rectangle().fill(Ink.edge).frame(height: 1).padding(.top, 6)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .transition(.opacity)
     }
 
     /// The command for shells and agents, and what to tell an agent about it.

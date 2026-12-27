@@ -94,6 +94,11 @@ func short(_ name: String) -> String {
     return line.count <= 40 ? line : line.prefix(39) + "…"
 }
 
+/// The project and program, as under a job's name.
+func subtitle(_ project: String, _ argv: [String]) -> String {
+    "\(short(project)) · \(short(programLabel(argv)))"
+}
+
 func jobTooltip(_ argv: [String], _ cwd: String?) -> String {
     var command = oneLine(argv.joined(separator: " "))
     if command.count > 300 { command = command.prefix(299) + "…" }
@@ -118,11 +123,14 @@ func clockTime(_ time: Double) -> String {
     return clock.string(from: Date(timeIntervalSince1970: time))
 }
 
+/// Says when the status was read once it is older than two checks, so old data never passes as live.
+func staleNote(asOf: Double?, now: Double) -> String? {
+    guard let asOf, now - asOf > 20 else { return nil }
+    return "Checked \(clockTime(asOf))"
+}
+
 private let failures: Set = ["failed", "timed_out", "lost"]
 private let recentShown = 3
-
-/// Whether a result is the kind the icon marks: failed, timed out or lost.
-func failedOutcome(_ outcome: String) -> Bool { failures.contains(outcome) }
 
 /// The newest results; an unseen failure is never left out, or the icon's dot would go unexplained.
 private func recentRows(_ recent: [Status.Recent], seen: Double) -> [RecentRow] {
@@ -167,7 +175,7 @@ private func hero(_ job: Status.Running) -> Hero {
     }
     if job.ownerGone == true { detail += " (owner gone)" }
     return Hero(id: job.id, name: placeName(job.cwd, job.project),
-                sub: "\(short(job.project)) · \(short(programLabel(job.argv)))",
+                sub: subtitle(job.project, job.argv),
                 big: big, bigNote: note, detail: detail,
                 tooltip: jobTooltip(job.argv, job.cwd), fraction: fraction, overdue: overdue)
 }
@@ -188,7 +196,7 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
         shown.icon = .error
         shown.tooltip = reason
         shown.summary = "Not connected"
-        shown.notice = Notice(title: reason, detail: "Retrying automatically; Check now looks straight away.")
+        shown.notice = Notice(title: reason, detail: "Trying again every 10s.")
         return shown
     }
 
@@ -249,19 +257,49 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
 
 private func waitRow(_ job: Status.Waiting, generatedAt: Double) -> WaitRow {
     WaitRow(id: job.id, place: job.place, name: placeName(job.cwd, job.project),
-            sub: "\(short(job.project)) · \(short(programLabel(job.argv)))",
+            sub: subtitle(job.project, job.argv),
             at: job.startsInSeconds.map { clockTime(generatedAt + $0) },
             wait: job.startsInSeconds.map { $0 < 1 ? "now" : "in \(span($0))" },
             tooltip: jobTooltip(job.argv, job.cwd))
 }
 
+// MARK: - notifications
+
+enum Notify: String, CaseIterable { case off, failures, all }
+
+struct Banner: Equatable {
+    let id, title, body: String
+    let sound: Bool
+}
+
+/// The banners a status calls for, oldest first, and the new mark: the end of the newest result
+/// handled, announced or not, so changing the choice replays nothing. With no mark yet, as at
+/// launch, everything is caught up silently.
+func announcements(_ status: Status, _ notify: Notify, through: Double?)
+    -> (banners: [Banner], through: Double) {
+    let newest = status.recent.map(\.endedAt).max() ?? 0
+    guard let through else { return ([], newest) }
+    let due = status.recent.filter { job in
+        job.endedAt > through
+            && (notify == .all || notify == .failures && failures.contains(job.outcome))
+    }
+    let banners = due.sorted { $0.endedAt < $1.endedAt }.map { job in
+        Banner(id: "\(job.id ?? job.project) \(job.endedAt)",
+               title: "\(placeName(job.cwd, job.project)): "
+                   + job.outcome.replacingOccurrences(of: "_", with: " "),
+               body: subtitle(job.project, job.argv), sound: failures.contains(job.outcome))
+    }
+    return (banners, max(through, newest))
+}
+
 // MARK: - text mode, for tests
 
-func render(_ shown: Presentation) -> String {
+func render(_ shown: Presentation, now: Double? = nil) -> String {
     var lines = ["icon: \(shown.icon.rawValue)", "title: \(shown.title)",
                  "tooltip: \(shown.tooltip)", "summary: \(shown.summary)",
                  String(format: "glyph: %.2f %d", shown.progress, shown.waiting.count)]
     if let asOf = shown.asOf { lines.append("as of: \(Int(asOf))") }
+    if let now, let note = staleNote(asOf: shown.asOf, now: now) { lines.append("header: \(note)") }
     lines.append("")
     func tip(_ text: String) { lines.append("    ? " + oneLine(text)) }
     if let notice = shown.notice {

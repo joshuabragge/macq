@@ -23,7 +23,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var latest: Result<Status, FetchError>?
     private var fetching = false
     private var again = false
-    private var timer: Timer?
+    /// The end of the newest result handled; nil until the first status, so a quit replays nothing.
+    private var announcedThrough: Double?
     private var outsideClicks: Any?
     /// `seen` as it was when the panel opened, so what was new stays listed while it is read.
     private var seenAtOpen: Double = 0
@@ -36,10 +37,6 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if UserDefaults.standard.object(forKey: "seen") == nil { seen = Date().timeIntervalSince1970 }
-        // no replay of old results on the first launch; notifications start from now
-        if UserDefaults.standard.object(forKey: "notifiedThrough") == nil {
-            AppSettings.notifiedThrough = Date().timeIntervalSince1970
-        }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.font = NSFont.monospacedDigitSystemFont(
             ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .regular)
@@ -49,7 +46,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.action = #selector(toggle)
         makePanel()
         UNUserNotificationCenter.current().delegate = self
-        schedulePolling()
+        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(timer, forMode: .common)
         refresh()
     }
 
@@ -73,20 +71,14 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSPasteboard.general.setString(agentInstructions, forType: .string)
             self?.state.copied = true
         }
-        state.checkNow = { [weak self] in self?.refresh(force: true) }
-        state.setPaused = { [weak self] in self?.setPaused($0) }
-        state.setNotifyFailures = { [weak self] in self?.setNotifications(true, $0) }
-        state.setNotifyFinish = { [weak self] in self?.setNotifications(false, $0) }
-        state.setPollSeconds = { [weak self] in self?.setPolling($0) }
+        state.setNotify = { [weak self] in self?.setNotify($0) }
         panel.contentView = FirstClickView(rootView: PanelRoot(state: state))
     }
 
     // MARK: status
 
-    /// `force` gets past Pause, for opening the panel and Check now.
-    private func refresh(force: Bool = false) {
+    private func refresh() {
         if fetching { return }
-        if AppSettings.paused && !force { return }
         fetching = true
         DispatchQueue.global().async {
             let result = fetch()
@@ -97,7 +89,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.show()
                 if self.again {
                     self.again = false
-                    self.refresh(force: true)
+                    self.refresh()
                 }
             }
         }
@@ -105,7 +97,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// For after an action: a status already being read may predate it.
     private func refreshAgain() {
-        if fetching { again = true } else { refresh(force: true) }
+        if fetching { again = true } else { refresh() }
     }
 
     private func show() {
@@ -149,14 +141,15 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else { state.toolInstalled = false }
         state.askingReplace = false
         state.copied = false
-        syncSettings()
+        state.showingSettings = false
+        state.notify = AppSettings.notify
         state.isOpen = true
         show()
         panel.makeKeyAndOrderFront(nil)
         button.highlight(true)
         outsideClicks = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in self?.close() }
-        refresh(force: true)
+        refresh()
     }
 
     private func close() {
@@ -214,89 +207,61 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.loginOn = login.status == .enabled
     }
 
-    // MARK: settings
+    // MARK: notifications
 
-    /// The queue is checked this often, until Pause or the chooser says otherwise.
-    private func schedulePolling() {
-        timer?.invalidate()
-        timer = nil
-        guard !AppSettings.paused else { return }
-        let polling = Timer(timeInterval: max(2, AppSettings.pollSeconds), repeats: true) {
-            [weak self] _ in self?.refresh()
+    private func announce(_ status: Status) {
+        let found = announcements(status, AppSettings.notify, through: announcedThrough)
+        announcedThrough = found.through
+        for banner in found.banners {
+            let content = UNMutableNotificationContent()
+            content.title = banner.title
+            content.body = banner.body
+            if banner.sound { content.sound = .default }
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: banner.id, content: content, trigger: nil))
         }
-        RunLoop.main.add(polling, forMode: .common)
-        timer = polling
     }
 
-    private func syncSettings() {
-        state.paused = AppSettings.paused
-        state.notifyFailures = AppSettings.notifyFailures
-        state.notifyFinish = AppSettings.notifyFinish
-        state.pollSeconds = AppSettings.pollSeconds
-    }
-
-    private func setPaused(_ on: Bool) {
-        AppSettings.paused = on
-        syncSettings()
-        schedulePolling()
-        show()
-    }
-
-    private func setPolling(_ seconds: Double) {
-        AppSettings.pollSeconds = seconds
-        syncSettings()
-        schedulePolling()
-    }
-
-    /// Asks macOS for permission the first time; a refusal is undone here, named for where to fix it.
-    private func setNotifications(_ forFailures: Bool, _ on: Bool) {
-        if forFailures { AppSettings.notifyFailures = on } else { AppSettings.notifyFinish = on }
-        syncSettings()
-        guard on else { return }
+    /// Asks macOS for permission the first time; a refusal turns the choice back off.
+    private func setNotify(_ choice: Notify) {
+        // turned on: only what ends from now, not what ended since the last check
+        if AppSettings.notify == .off {
+            announcedThrough = announcedThrough.map { max($0, Date().timeIntervalSince1970) }
+        }
+        AppSettings.notify = choice
+        state.notify = choice
+        state.problem = nil
+        guard choice != .off else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) {
             [weak self] granted, _ in
             DispatchQueue.main.async {
                 guard let self, !granted else { return }
-                if forFailures { AppSettings.notifyFailures = false } else { AppSettings.notifyFinish = false }
-                self.syncSettings()
+                AppSettings.notify = .off
+                self.state.notify = .off
                 self.state.problem =
                     "macq menu cannot show notifications; allow them for it in System Settings › Notifications."
             }
         }
     }
-
-    /// One notification per job the panel has not shown ended, so a closed panel still hears of results.
-    /// Whatever arrives while the app was quit, paused or busy is caught up silently.
-    private func announce(_ status: Status) {
-        var through = AppSettings.notifiedThrough
-        if AppSettings.notifyFailures || AppSettings.notifyFinish {
-            let center = UNUserNotificationCenter.current()
-            for job in status.recent where job.endedAt > through {
-                let failed = failedOutcome(job.outcome)
-                guard failed ? AppSettings.notifyFailures : AppSettings.notifyFinish else { continue }
-                let content = UNMutableNotificationContent()
-                content.title = "\(placeName(job.cwd, job.project)): "
-                    + job.outcome.replacingOccurrences(of: "_", with: " ")
-                content.body = oneLine(job.argv.joined(separator: " "))
-                if failed { content.sound = .default }
-                center.add(UNNotificationRequest(
-                    identifier: "\(job.id ?? job.project) \(job.endedAt)", content: content, trigger: nil))
-                through = job.endedAt
-            }
-        } else {
-            through = max(through, status.generatedAt)
-        }
-        AppSettings.notifiedThrough = max(AppSettings.notifiedThrough, through)
-    }
 }
 
-/// So a banner shows even though the app never becomes active.
 extension MenuBar: UNUserNotificationCenterDelegate {
+    /// So a banner shows even while the app counts as in front.
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler:
                                 @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
+        completionHandler([.banner, .list, .sound])
+    }
+
+    /// Clicking a banner opens the panel.
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            DispatchQueue.main.async { if !self.state.isOpen { self.open() } }
+        }
+        completionHandler()
     }
 }
 
@@ -304,9 +269,20 @@ extension MenuBar: UNUserNotificationCenterDelegate {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments.first == "--render" {
-    var seen = 0.0
-    if arguments.count == 3, arguments[1] == "--seen" { seen = Double(arguments[2]) ?? 0 }
-    print(render(present(fetch(), seen: seen)))
+    func value(_ flag: String) -> Double? {
+        arguments.firstIndex(of: flag).flatMap { $0 + 1 < arguments.count ? Double(arguments[$0 + 1]) : nil }
+    }
+    print(render(present(fetch(), seen: value("--seen") ?? 0), now: value("--now")))
+    exit(0)
+}
+if arguments.first == "--announce", arguments.count >= 2, let notify = Notify(rawValue: arguments[1]) {
+    guard case .success(let status) = fetch() else { exit(1) }
+    let found = announcements(status, notify,
+                              through: arguments.count > 2 ? Double(arguments[2]) : nil)
+    print("through: \(Int(found.through))")
+    for banner in found.banners {
+        print("\(banner.title) | \(banner.body) | \(banner.sound ? "sound" : "silent")")
+    }
     exit(0)
 }
 if arguments.first == "--act", arguments.count == 3, let action = Action(rawValue: arguments[1]) {
