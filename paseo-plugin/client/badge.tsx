@@ -1,8 +1,25 @@
 import { useQuery } from "@tanstack/react-query";
-import type { PluginClientContext, PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginSvgIcon, PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
 import { useRpc, useWorkspace } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { queueSnapshot } from "../shared/queue";
+
+/** Inline SVG icons echoing the mac menu-bar glyph: a rounded top bar that fills
+ * with the running job, and two thin lines below for waiting jobs. Drawn in
+ * currentColor so they follow light and dark themes like the template image does. */
+const macqBars = (partials: string) =>
+  ({ svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 17 14" width="17" height="14" fill="currentColor">${partials}</svg>` });
+
+const runningIcon = macqBars(
+  '<rect x="0" y="0" width="17" height="6" rx="2" opacity="0.28"/>' +
+  '<rect x="0" y="0" width="11" height="6" rx="2"/>' +
+  '<rect x="0" y="8" width="17" height="2" rx="1"/>' +
+  '<rect x="0" y="12" width="17" height="2" rx="1"/>');
+
+const waitingIcon = macqBars(
+  '<rect x="0" y="0" width="17" height="6" rx="2" opacity="0.28"/>' +
+  '<rect x="0" y="8" width="17" height="2" rx="1"/>' +
+  '<rect x="0" y="12" width="10" height="2" rx="1" opacity="0.45"/>');
 
 function prettySpan(seconds: number): string {
   if (seconds < 60) return `${Math.round(seconds)}s`;
@@ -33,17 +50,19 @@ function isMine(entryCwd: string, workspaceCwd: string): boolean {
 
 type Queue = NonNullable<ReturnType<typeof useQueue>["data"]>;
 
+type Badge = { icon: PluginSvgIcon; label: string; tone: "info" | "warning" } | null;
+
 function badgeFor(
   queue: Queue | undefined,
   cwd: string | undefined,
-): { icon: "Hammer" | "Hourglass"; label: string; tone: "info" | "warning" } | null {
+): Badge {
   if (!queue || !cwd) return null;
   const runningMine = queue.running && isMine(queue.running.cwd, cwd);
   const waitingMine = queue.waiting.filter((job) => isMine(job.cwd, cwd));
   if (runningMine && waitingMine.length > 0) {
     const first = waitingMine[0];
     const eta = first.startsInSeconds != null ? ` · ~${prettySpan(first.startsInSeconds)}` : "";
-    return { icon: "Hourglass", label: `⏳ #${first.place}${eta}`, tone: "warning" };
+    return { icon: waitingIcon, label: `#${first.place}${eta}`, tone: "warning" };
   }
   if (runningMine && queue.running) {
     const left =
@@ -51,15 +70,15 @@ function badgeFor(
         ? Math.max(queue.running.usualSeconds - queue.running.seconds, 0)
         : null;
     return {
-      icon: "Hammer",
-      label: left != null ? `🔨 ~${prettySpan(left)} left` : `🔨 ${prettySpan(queue.running.seconds)}`,
+      icon: runningIcon,
+      label: left != null ? `~${prettySpan(left)} left` : prettySpan(queue.running.seconds),
       tone: "info",
     };
   }
   if (waitingMine.length > 0) {
     const first = waitingMine[0];
     const eta = first.startsInSeconds != null ? ` · ~${prettySpan(first.startsInSeconds)}` : "";
-    return { icon: "Hourglass", label: `⏳ #${first.place}${eta}`, tone: "info" };
+    return { icon: waitingIcon, label: `#${first.place}${eta}`, tone: "info" };
   }
   return null;
 }
@@ -80,7 +99,7 @@ export function contribute(client: PluginClientContext) {
   return client.addWorkspaceRowBadgeItem({
     id: "macq-badge",
     title: "macq queue status",
-    icon: "Hourglass",
+    icon: waitingIcon,
     Component: MacqBadge,
   });
 }
