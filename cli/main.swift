@@ -7,7 +7,7 @@ func snapshot() -> Object {
     let outside = outsideBuilds(holder)  // a full process scan: never while holding the lock
     let state = withState { $0 }  // read again: the queue may have moved during the scan
     let time = now()
-    let shared = ["id", "project", "argv", "cwd", "joined_at"]
+    let shared = ["id", "project", "argv", "cwd", "joined_at", "session"]
 
     var current = JSON.null
     if let job = state.running {

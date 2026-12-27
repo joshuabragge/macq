@@ -723,6 +723,22 @@ class StatusData(Base):
         self.assertEqual(len(queued["id"]), 32)
         self.open_gate(gate)
 
+    def test_session_stamp_is_carried_through(self):
+        env = dict(self.env, OPENCODE_SESSION_ID="ses_test123")
+        gate, cmd = self.gate("hold")
+        self.run_job(*cmd, env=env)
+        wait_for(self.running, what="running")
+        queued = self.run_job("echo", "hi", env=env)
+        wait_for(lambda: len(self.state()["jobs"]) == 2, what="join")
+        data = self.data()
+        self.assertEqual(data["running"]["session"], "ses_test123")
+        self.assertEqual(data["waiting"][0]["session"], "ses_test123")
+        self.open_gate(gate)
+        self.finish(queued)
+        (done,) = wait_for(lambda: [r for r in self.data()["recent"] if r["argv"] == ["echo", "hi"]],
+                           what="the record")
+        self.assertEqual(done["session"], "ses_test123")
+
     def test_outside_builds_are_listed(self):
         other = self.outside()
         (found,) = wait_for(lambda: self.data()["outside"], what="outside build")
