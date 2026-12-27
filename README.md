@@ -157,8 +157,17 @@ out or was lost since you last opened the panel.
 Click it for the panel: the running job, what is up next and when each job should
 start, builds started without macq, and the last three results. Jobs are named for
 their worktree or folder, so several runs of one script can be told apart. Point at
-a waiting job (or right-click it) to run it next or cancel it. Turn on **Open at
-login** to keep the app after a restart. Animations stop under Reduce Motion.
+a waiting job (or right-click it) to run it next or cancel it. The header shows when
+the status was last checked, so a stale reading never masquerades as a live one.
+Animations stop under Reduce Motion.
+
+**Check now** refreshes straight away, without waiting for the next scheduled check.
+**Settings** unfolds how often the queue is checked (5s, 10s or 30s), **Pause**, which
+stops checking and notifications until resumed, and what ends a job should be announced
+with a notification: failures, every finish, or both. If macOS is not yet asked, turning
+on a notification setting asks; a refusal turns it back off and says where to allow it.
+Notifications are per job: nothing arrives for results from before the setting was
+turned on, and a pause or a quit catches up silently.
 
 The panel has two buttons for using `macq` from a terminal or a coding agent:
 

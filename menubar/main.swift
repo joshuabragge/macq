@@ -2,6 +2,7 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import UserNotifications
 
 /// A borderless window that still takes the keyboard.
 final class PanelWindow: NSPanel {
@@ -22,6 +23,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var latest: Result<Status, FetchError>?
     private var fetching = false
     private var again = false
+    private var timer: Timer?
     private var outsideClicks: Any?
     /// `seen` as it was when the panel opened, so what was new stays listed while it is read.
     private var seenAtOpen: Double = 0
@@ -34,6 +36,10 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if UserDefaults.standard.object(forKey: "seen") == nil { seen = Date().timeIntervalSince1970 }
+        // no replay of old results on the first launch; notifications start from now
+        if UserDefaults.standard.object(forKey: "notifiedThrough") == nil {
+            AppSettings.notifiedThrough = Date().timeIntervalSince1970
+        }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.font = NSFont.monospacedDigitSystemFont(
             ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .regular)
@@ -42,8 +48,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.target = self
         item.button?.action = #selector(toggle)
         makePanel()
-        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.refresh() }
-        RunLoop.main.add(timer, forMode: .common)
+        UNUserNotificationCenter.current().delegate = self
+        schedulePolling()
         refresh()
     }
 
@@ -67,23 +73,31 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSPasteboard.general.setString(agentInstructions, forType: .string)
             self?.state.copied = true
         }
+        state.checkNow = { [weak self] in self?.refresh(force: true) }
+        state.setPaused = { [weak self] in self?.setPaused($0) }
+        state.setNotifyFailures = { [weak self] in self?.setNotifications(true, $0) }
+        state.setNotifyFinish = { [weak self] in self?.setNotifications(false, $0) }
+        state.setPollSeconds = { [weak self] in self?.setPolling($0) }
         panel.contentView = FirstClickView(rootView: PanelRoot(state: state))
     }
 
     // MARK: status
 
-    private func refresh() {
+    /// `force` gets past Pause, for opening the panel and Check now.
+    private func refresh(force: Bool = false) {
         if fetching { return }
+        if AppSettings.paused && !force { return }
         fetching = true
         DispatchQueue.global().async {
             let result = fetch()
             DispatchQueue.main.async {
                 self.fetching = false
                 self.latest = result
+                if case .success(let status) = result { self.announce(status) }
                 self.show()
                 if self.again {
                     self.again = false
-                    self.refresh()
+                    self.refresh(force: true)
                 }
             }
         }
@@ -91,7 +105,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// For after an action: a status already being read may predate it.
     private func refreshAgain() {
-        if fetching { again = true } else { refresh() }
+        if fetching { again = true } else { refresh(force: true) }
     }
 
     private func show() {
@@ -135,13 +149,14 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else { state.toolInstalled = false }
         state.askingReplace = false
         state.copied = false
+        syncSettings()
         state.isOpen = true
         show()
         panel.makeKeyAndOrderFront(nil)
         button.highlight(true)
         outsideClicks = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in self?.close() }
-        refresh()
+        refresh(force: true)
     }
 
     private func close() {
@@ -197,6 +212,91 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
             state.problem = "Open at login did not change: \(error.localizedDescription)"
         }
         state.loginOn = login.status == .enabled
+    }
+
+    // MARK: settings
+
+    /// The queue is checked this often, until Pause or the chooser says otherwise.
+    private func schedulePolling() {
+        timer?.invalidate()
+        timer = nil
+        guard !AppSettings.paused else { return }
+        let polling = Timer(timeInterval: max(2, AppSettings.pollSeconds), repeats: true) {
+            [weak self] _ in self?.refresh()
+        }
+        RunLoop.main.add(polling, forMode: .common)
+        timer = polling
+    }
+
+    private func syncSettings() {
+        state.paused = AppSettings.paused
+        state.notifyFailures = AppSettings.notifyFailures
+        state.notifyFinish = AppSettings.notifyFinish
+        state.pollSeconds = AppSettings.pollSeconds
+    }
+
+    private func setPaused(_ on: Bool) {
+        AppSettings.paused = on
+        syncSettings()
+        schedulePolling()
+        show()
+    }
+
+    private func setPolling(_ seconds: Double) {
+        AppSettings.pollSeconds = seconds
+        syncSettings()
+        schedulePolling()
+    }
+
+    /// Asks macOS for permission the first time; a refusal is undone here, named for where to fix it.
+    private func setNotifications(_ forFailures: Bool, _ on: Bool) {
+        if forFailures { AppSettings.notifyFailures = on } else { AppSettings.notifyFinish = on }
+        syncSettings()
+        guard on else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) {
+            [weak self] granted, _ in
+            DispatchQueue.main.async {
+                guard let self, !granted else { return }
+                if forFailures { AppSettings.notifyFailures = false } else { AppSettings.notifyFinish = false }
+                self.syncSettings()
+                self.state.problem =
+                    "macq menu cannot show notifications; allow them for it in System Settings › Notifications."
+            }
+        }
+    }
+
+    /// One notification per job the panel has not shown ended, so a closed panel still hears of results.
+    /// Whatever arrives while the app was quit, paused or busy is caught up silently.
+    private func announce(_ status: Status) {
+        var through = AppSettings.notifiedThrough
+        if AppSettings.notifyFailures || AppSettings.notifyFinish {
+            let center = UNUserNotificationCenter.current()
+            for job in status.recent where job.endedAt > through {
+                let failed = failedOutcome(job.outcome)
+                guard failed ? AppSettings.notifyFailures : AppSettings.notifyFinish else { continue }
+                let content = UNMutableNotificationContent()
+                content.title = "\(placeName(job.cwd, job.project)): "
+                    + job.outcome.replacingOccurrences(of: "_", with: " ")
+                content.body = oneLine(job.argv.joined(separator: " "))
+                if failed { content.sound = .default }
+                center.add(UNNotificationRequest(
+                    identifier: "\(job.id ?? job.project) \(job.endedAt)", content: content, trigger: nil))
+                through = job.endedAt
+            }
+        } else {
+            through = max(through, status.generatedAt)
+        }
+        AppSettings.notifiedThrough = max(AppSettings.notifiedThrough, through)
+    }
+}
+
+/// So a banner shows even though the app never becomes active.
+extension MenuBar: UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler:
+                                @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
     }
 }
 

@@ -121,6 +121,9 @@ func clockTime(_ time: Double) -> String {
 private let failures: Set = ["failed", "timed_out", "lost"]
 private let recentShown = 3
 
+/// Whether a result is the kind the icon marks: failed, timed out or lost.
+func failedOutcome(_ outcome: String) -> Bool { failures.contains(outcome) }
+
 /// The newest results; an unseen failure is never left out, or the icon's dot would go unexplained.
 private func recentRows(_ recent: [Status.Recent], seen: Double) -> [RecentRow] {
     func unseen(_ job: Status.Recent) -> Bool {
@@ -185,7 +188,7 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
         shown.icon = .error
         shown.tooltip = reason
         shown.summary = "Not connected"
-        shown.notice = Notice(title: reason, detail: "Trying again every 10s.")
+        shown.notice = Notice(title: reason, detail: "Retrying automatically; Check now looks straight away.")
         return shown
     }
 
