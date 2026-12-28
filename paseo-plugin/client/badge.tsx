@@ -75,9 +75,11 @@ function badgeFor(
       queue.running.usualSeconds != null
         ? Math.max(queue.running.usualSeconds - queue.running.seconds, 0)
         : null;
+    // Without a known usual duration there is no honest estimate; a stable
+    // label beats a ticking elapsed count that changes on every poll.
     return {
       icon: runningIcon,
-      label: left != null ? `~${prettySpan(left)} left` : prettySpan(queue.running.seconds),
+      label: left != null ? `~${prettySpan(left)} left` : "running",
       tone: "info",
     };
   }
