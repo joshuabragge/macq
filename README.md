@@ -52,6 +52,9 @@ macq run -- <command> [args...]   # wait your turn, run here, return its exit co
 macq status                       # running job, queue, expected starts, recent results
 macq status --json                # the same as data
 macq run --next -- <command>      # join at the front of the waiting jobs
+macq run --shared -- <command>    # may run beside other jobs
+macq run --use sim=A,B -- <cmd>   # needs one of these; see below
+macq slots [n]                    # how many jobs may run at once
 macq next <id>                    # move a waiting job to the front
 macq move <id> <place>            # move a waiting job to a place (1 is next)
 macq cancel <id>                  # drop a waiting job
@@ -67,6 +70,45 @@ nohup macq run -- <command> > "$LOG" 2>&1 &
 macq status
 tail "$LOG"     # the last line is "macq: finished, exit N" when done
 ```
+
+## Running more than one job at once
+
+macq runs one job at a time unless you allow more:
+
+```sh
+macq slots 2    # saved for every session on this Mac; `macq slots` prints it
+```
+
+**Update every copy of macq first** (the command and the menu bar app). An older
+copy run inside a second job does not recognise its parent and waits behind it
+until the time limit.
+
+A job that says nothing still runs alone. Jobs opt in:
+
+```sh
+macq run --shared -- swift test                 # needs nothing named
+macq run --use sim=<UDID>,<UDID> -- \
+  xcodebuild test -scheme MyApp -destination 'id={sim}'
+macq run --use sim=<UDID> --use db=test1,test2 -- scripts/ci.sh
+```
+
+* Each `--use label=choice,choice` is one thing the job needs. It starts only when
+  it can have all of them, and no two running jobs hold the same choice. The text
+  is what counts, across labels and projects: `port=5432` and `db=5432` clash.
+* The command gets each pick as `{label}` in its arguments (`${label}` is left to
+  the shell) and as `MACQ_USE_<LABEL>`.
+* Name simulators and devices by UDID, ports by number, files and local databases
+  by absolute path, so that two projects mean the same thing by the same name.
+* `--use` must list everything the job needs: naming only some gives up the
+  protection of running alone.
+* Jobs from one worktree or folder never run together.
+* The queue stays in order: while the front job waits, so do those behind it.
+* A build started without macq still holds everyone back.
+* A `macq run` inside a job runs at once. Inside a job that shares the Mac it may
+  only use what that job holds, so declare needs on the outer run.
+
+macq only hands out turns. It does not create or reset databases or simulators,
+or measure CPU and memory.
 
 ## Jumping the queue
 
@@ -130,6 +172,8 @@ started. The limit does not apply to builds started without macq, or to a
 | Field | Contents |
 |---|---|
 | `version` | `1` |
+| `slots` | how many jobs may run at once |
+| `running_all` | every running job, the one that started first first; `running` is the first of them |
 | `generated_at` | Unix time |
 | `running` | the running job or `null`: `id`, `project`, `argv`, `cwd`, `commit`, `dirty`, `joined_at`, `started_at`, `running_seconds`, `usual_seconds`, `limit_seconds`, `owner_gone` |
 | `waiting` | in order: `place`, `id`, `project`, `argv`, `cwd`, `commit`, `dirty`, `joined_at`, `moved`, `starts_in_seconds`, `limit_seconds` |
@@ -201,7 +245,8 @@ anything on the Mac can sign as you.
 
 ## How it behaves
 
-- One job at a time, first come first served unless reordered, for one user account.
+- One job at a time unless you raise `macq slots`, first come first served unless
+  reordered, for one user account.
 - A running job is stopped only at its time limit (or when you kill its own
   `macq run`). A job also waits for any `xcodebuild`,
   `swift test` or `ci-local.sh` (a conventional name for a local CI script)
@@ -242,6 +287,11 @@ secrets in command arguments.
 > `--next`, `macq next` or `macq move` only when I ask you to. `macq cancel`
 > only jobs you queued yourself, unless I ask. A job is stopped after 2 hours;
 > pass `--limit` if one really needs longer. Never stop another session's run.
+> If a job can run beside others, say what it needs: `--use sim=<UDID>,<UDID>`
+> (macq picks a free one and replaces `{sim}` in the command), or `--shared` if it
+> needs nothing. List everything it needs, or leave both off and it runs alone.
+> Name simulators and devices by UDID, ports by number, files and local databases
+> by absolute path. Do not change `macq slots` unless I ask.
 
 ## Test
 

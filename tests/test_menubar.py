@@ -130,6 +130,31 @@ class Status(Base):
         self.assertIn("  past the usual time · usual run 26m", out)
         self.assertIn("glyph: 1.00 0", out)
 
+    def several(self, *jobs):
+        status = snap(jobs[0])
+        status["running_all"] = list(jobs)
+        return self.render(status)
+
+    def test_every_running_job_has_a_card_in_start_order(self):
+        out = self.several(
+            run_job(cwd="/x/first", using=[{"label": "sim", "choice": "iPhone 16"}]),
+            run_job(id="s" * 32, cwd="/x/second", running_seconds=60, usual_seconds=600))
+        first = out.index("  first  ·  22m left, usually")
+        self.assertLess(first, out.index("  second  ·  9m left, usually"))
+        self.assertIn("  Alpha · ci-local.sh · sim=iPhone 16", out)
+        self.assertIn("summary: 2 running", out)
+
+    def test_the_menu_bar_follows_the_job_closest_to_finishing(self):
+        slow, quick = run_job(), run_job(id="s" * 32, running_seconds=60, usual_seconds=120)
+        unknown = run_job(id="u" * 32, usual_seconds=None)
+        late = run_job(id="l" * 32, running_seconds=130, usual_seconds=120)
+        out = self.several(unknown, slow, quick)
+        self.assertEqual(out[1], "title: 1m")
+        self.assertIn("glyph: 0.50 0", out)
+        out = self.several(quick, late)
+        self.assertEqual(out[1], "title: 2m+")
+        self.assertIn("glyph: 1.00 0", out)
+
     def test_outside_blocks_queue(self):
         out = self.render(snap(waiting=[wait_job(1)],
                                outside=[{"pid": 1, "name": "xcodebuild", "cwd": "/x/driver"}]))

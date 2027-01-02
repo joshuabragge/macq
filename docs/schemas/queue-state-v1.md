@@ -28,7 +28,9 @@ output, and nothing derives state of its own.
 |-------|------|---------|
 | `version` | int | Schema version, currently `1`. |
 | `generated_at` | number | Unix seconds when the snapshot was taken. |
-| `running` | object\|null | The job holding the slot, or `null` when idle. |
+| `slots` | int | How many jobs may run at once. |
+| `running` | object\|null | The running job that started first, or `null` when idle. |
+| `running_all` | array | Every running job, by start time, including `running`. |
 | `waiting` | array | Queued jobs, front first. `waiting[i]["place"] == i + 1`. |
 | `outside` | array\|null | Heavy builds detected outside the queue, or `null` if the process list could not be read. |
 | `recent` | array | Finished jobs, newest first (bounded history). |
@@ -48,8 +50,12 @@ Fields shared by `running` and `waiting` entries:
 | `commit` | string\|null | HEAD commit at join time, if in a git repo. |
 | `dirty` | bool\|null | Whether the worktree was dirty at join time. |
 | `limit_seconds` | int\|null | Time limit in seconds, or `null` for none. |
+| `shared` | bool | True when the job may run beside others (`--shared` or `--use`). |
+| `needs` | array | `{"label", "choices"}` for each `--use`, in the order given. |
 
-`running` additionally has:
+`argv` is the command as queued, before `{label}` is replaced.
+
+`running` and `running_all` entries additionally have:
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -57,6 +63,7 @@ Fields shared by `running` and `waiting` entries:
 | `running_seconds` | number | Seconds elapsed so far. |
 | `usual_seconds` | number\|null | Estimated duration from history (median of past runs of the same command signature); `null` when there is no history. |
 | `owner_gone` | bool | True when the macq that owns the command is gone. |
+| `using` | array | `{"label", "choice"}`: what the job holds. |
 
 `waiting` additionally has:
 

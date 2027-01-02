@@ -86,7 +86,16 @@ struct State {
         jobs.filter { $0.status == "waiting" }.enumerated()
             .sorted { ($0.element.seq, $0.offset) < ($1.element.seq, $1.offset) }.map(\.element)
     }
-    var running: Job? { jobs.first { $0.status == "running" } }
+    /// Running jobs, the one that started first first.
+    var runningAll: [Job] {
+        jobs.filter { $0.status == "running" }.enumerated()
+            .sorted { ($0.element["started_at"]?.number ?? 0, $0.offset)
+                < ($1.element["started_at"]?.number ?? 0, $1.offset) }.map(\.element)
+    }
+    var slots: Int {
+        get { max(1, root["slots"]?.int ?? 1) }
+        set { root["slots"] = .int(newValue) }
+    }
 
     mutating func update(_ id: String, _ change: (inout Job) -> Void) {
         var all = jobs
@@ -254,7 +263,7 @@ private func resolved(_ path: String) -> String {
 }
 
 /// Project name shared by all worktrees of a repo, and the history key for this command.
-func projectAndKey(_ cwd: String, _ argv: [String]) -> (project: String, key: String) {
+func projectAndKey(_ cwd: String, _ argv: [String]) -> (project: String, key: String, folder: String) {
     let top = git(cwd, "rev-parse", "--show-toplevel")
     var root = cwd
     if let found = git(cwd, "rev-parse", "--git-common-dir"), !found.isEmpty {
@@ -266,7 +275,8 @@ func projectAndKey(_ cwd: String, _ argv: [String]) -> (project: String, key: St
     if let top, !top.isEmpty {  // the same command from two worktrees is the same command
         words = argv.map { $0.replacingOccurrences(of: top, with: ".", options: .literal) }
     }
-    return (project, JSON.array([.string(project), .array(words.map { .string($0) })]).text())
+    return (project, JSON.array([.string(project), .array(words.map { .string($0) })]).text(),
+            top.flatMap { $0.isEmpty ? nil : $0 } ?? cwd)
 }
 
 // MARK: - estimates
@@ -291,25 +301,6 @@ func prettySpan(_ value: Double) -> String {
     if seconds < 60 { return "\(seconds)s" }
     if seconds < 3600 { return String(format: "%dm%02ds", seconds / 60, seconds % 60) }
     return String(format: "%dh%02dm", seconds / 3600, seconds / 60 % 60)
-}
-
-/// {job id: seconds until it starts} for every waiting job whose start can be estimated.
-func estimatedWaits(_ state: State, _ outside: [Build]?) -> [String: Double] {
-    var wait: Double? = 0
-    if outside == nil || !outside!.isEmpty {
-        wait = nil
-    } else if let current = state.running {
-        let typical = expected(current.key, state.history)
-        let elapsed = now() - (current["started_at"]?.number ?? 0)
-        wait = typical.flatMap { $0 > elapsed ? $0 - elapsed : nil }
-    }
-    var waits: [String: Double] = [:]
-    for job in state.waiting {
-        waits[job.id] = wait
-        if let soFar = wait, let typical = expected(job.key, state.history) { wait = soFar + typical }
-        else { wait = nil }
-    }
-    return waits
 }
 
 /// Seconds for "45s", "30m", "2h" or "1h30m", 0 for "none", nil for anything else.

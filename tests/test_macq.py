@@ -687,6 +687,306 @@ class TimeLimitEdges(Limits):
         self.assertIn("1h30m", err.splitlines()[0])
 
 
+class Parallel(Base):
+    def slots(self, n):
+        rc, _, err = self.finish(self.start(["slots", str(n)]))
+        self.assertEqual(rc, 0, err)
+
+    def folder(self, name):
+        path = os.path.join(self.tmp, "in", name)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def job(self, name, *flags):
+        """A job in its own folder that runs until its gate is opened."""
+        gate, cmd = self.gate(name)
+        before = len(self.state()["jobs"])
+        p = self.start(["run", *flags, "--"] + cmd, cwd=self.folder(name))
+        wait_for(lambda: len(self.state()["jobs"]) > before, what="join " + name)
+        return gate, p
+
+    def ran(self):
+        """Names of the running jobs."""
+        return sorted(os.path.basename(j["cwd"]) for j in self.running())
+
+    def expect(self, *names):
+        wait_for(lambda: self.ran() == sorted(names), what="running %s" % (names,))
+
+    def stays(self, *names):
+        time.sleep(0.6)
+        self.assertEqual(self.ran(), sorted(names))
+
+    def end(self, job):
+        self.open_gate(job[0])
+        rc, _, err = self.finish(job[1])
+        self.assertEqual(rc, 0, err)
+
+    def data(self):
+        rc, out, err = self.finish(self.start(["status", "--json"]))
+        self.assertEqual(rc, 0, err)
+        return json.loads(out)
+
+    def test_slots_default_is_one_and_is_saved(self):
+        self.assertEqual(self.finish(self.start(["slots"]))[1], "1\n")
+        self.slots(3)
+        self.assertEqual(self.finish(self.start(["slots"]))[1], "3\n")
+        self.assertEqual(self.data()["slots"], 3)
+
+    def test_bad_slot_counts_change_nothing(self):
+        self.slots(2)
+        for bad in ("0", "-1", "two", ""):
+            self.assertEqual(self.finish(self.start(["slots", bad]))[0], 2, bad)
+        self.assertEqual(self.data()["slots"], 2)
+
+    def test_shared_jobs_run_together_up_to_the_slots(self):
+        self.slots(2)
+        a, b, c = (self.job(n, "--shared") for n in "abc")
+        self.expect("a", "b")
+        self.stays("a", "b")
+        self.end(b)
+        self.expect("a", "c")
+        self.end(a)
+        self.end(c)
+
+    def test_unmarked_job_runs_alone(self):
+        self.slots(2)
+        a = self.job("a", "--shared")
+        self.expect("a")
+        b = self.job("b")
+        self.stays("a")
+        self.end(a)
+        self.expect("b")
+        c = self.job("c", "--shared")
+        self.stays("b")
+        self.end(b)
+        self.end(c)
+
+    def test_same_folder_never_runs_together(self):
+        self.slots(2)
+        a = self.job("a", "--shared")
+        self.expect("a")
+        gate, cmd = self.gate("again")
+        p = self.start(["run", "--shared", "--"] + cmd, cwd=self.folder("a"))
+        wait_for(lambda: len(self.state()["jobs"]) == 2, what="second join")
+        self.stays("a")
+        self.end(a)
+        self.open_gate(gate)
+        self.assertEqual(self.finish(p)[0], 0)
+
+    def test_order_is_strict_behind_a_blocked_job(self):
+        self.slots(2)
+        a = self.job("a", "--shared")
+        self.expect("a")
+        b = self.job("b")
+        c = self.job("c", "--shared")
+        self.stays("a")
+        self.end(a)
+        self.expect("b")
+        self.end(b)
+        self.end(c)
+
+    def test_job_without_new_fields_is_exclusive(self):
+        self.check_exclusive(lambda job: [job.pop(k, None) for k in ("shared", "rules", "folder")])
+
+    def test_higher_rules_number_is_exclusive(self):
+        self.check_exclusive(lambda job: job.update(rules=2))
+
+    def check_exclusive(self, change):
+        self.slots(2)
+        a = self.job("a", "--shared")
+        self.expect("a")
+        with self.edit_state() as state:
+            change(state["jobs"][0])
+        b = self.job("b", "--shared")
+        self.stays("a")
+        self.end(a)
+        self.end(b)
+
+    def test_lowering_slots_stops_nothing(self):
+        self.slots(2)
+        a, b = self.job("a", "--shared"), self.job("b", "--shared")
+        self.expect("a", "b")
+        self.slots(1)
+        c = self.job("c", "--shared")
+        self.stays("a", "b")
+        self.end(a)
+        self.stays("b")
+        self.end(b)
+        self.end(c)
+
+    def test_outside_build_blocks_shared_jobs(self):
+        self.slots(2)
+        other = self.outside()
+        a = self.job("a", "--shared")
+        self.stays()
+        other.kill()
+        other.wait()
+        self.expect("a")
+        self.end(a)
+
+    def test_status_json_lists_all_running(self):
+        self.slots(2)
+        a = self.job("a", "--shared")
+        self.expect("a")
+        b = self.job("b", "--shared")
+        self.expect("a", "b")
+        data = self.data()
+        self.assertEqual([os.path.basename(j["cwd"]) for j in data["running_all"]], ["a", "b"])
+        self.assertEqual(data["running"], dict(data["running_all"][0],
+                                               running_seconds=data["running"]["running_seconds"]))
+        self.assertTrue(data["running"]["shared"])
+        self.assertEqual(data["outside"], [])
+        text = self.status()
+        self.assertEqual(text.count("Running: "), 2, text)
+        self.assertIn("Slots: 2", text)
+        self.end(a)
+        self.end(b)
+
+    def test_nested_run_in_the_second_job_does_not_queue(self):
+        self.slots(2)
+        a = self.job("a", "--shared")
+        self.expect("a")
+        p = self.start(["run", "--shared", "--", *MACQ, "run", "--", "echo", "inner"],
+                       cwd=self.folder("b"))
+        rc, out, err = self.finish(p, timeout=20)
+        self.assertEqual((rc, out.strip()), (0, "inner"), err)
+        self.end(a)
+
+    def test_cancelled_front_job_stops_blocking(self):
+        self.slots(2)
+        a = self.job("a", "--shared")
+        self.expect("a")
+        b = self.job("b")
+        c = self.job("c", "--shared")
+        front = self.data()["waiting"][0]["id"]
+        self.assertEqual(self.finish(self.start(["cancel", front]))[0], 0)
+        self.expect("a", "c")
+        self.assertEqual(self.finish(b[1])[0], 125)
+        self.end(a)
+        self.end(c)
+
+    def test_estimates_with_two_slots(self):
+        cmds = {n: self.gate(n)[1] for n in "abcd"}
+        seconds = {"a": 500, "b": 100, "c": 50, "d": 10}
+        self.seed_state(slots=2, history={json.dumps([n, cmds[n]]): [seconds[n]] for n in "abcd"})
+        jobs = []
+        for n in "abcd":
+            jobs.append(self.job(n, "--shared"))
+        self.expect("a", "b")
+        c, d = self.data()["waiting"]
+        self.assertTrue(90 < c["starts_in_seconds"] <= 100, c)
+        self.assertTrue(140 < d["starts_in_seconds"] <= 150, d)
+        for job in jobs:
+            self.end(job)
+
+
+class Needs(Parallel):
+    """--use. Inherits the helpers; the tests of Parallel are not run again."""
+
+    def say(self, *flags, cmd=("echo", "ok"), name="x", **kw):
+        return self.finish(self.start(["run", *flags, "--", *cmd], cwd=self.folder(name), **kw),
+                           timeout=30)
+
+    def picks(self):
+        return {os.path.basename(j["cwd"]): [u["choice"] for u in j["using"]]
+                for j in self.running()}
+
+    def test_the_command_is_given_its_picks(self):
+        rc, out, err = self.say("--use", "sim=iPhone 16,other", "--use", "db_1=pg", cmd=(
+            "sh", "-c", 'printf "%s|" "$@" "$MACQ_USE_SIM" "$MACQ_USE_DB_1"', "-",
+            "name={sim}", "{db_1}{sim}", "{nope}", "${sim}", "{sim"))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "name=iPhone 16|pgiPhone 16|{nope}|${sim}|{sim|iPhone 16|pg|")
+
+    def test_bytes_that_are_not_text_are_kept(self):
+        p = self.start(["run", "--use", "a=b", "--", "printf", "%s", os.fsdecode(b"\xff{a}")],
+                       cwd=self.folder("x"))
+        p.stdout.reconfigure(errors="surrogateescape")
+        rc, out, err = self.finish(p)
+        self.assertEqual(os.fsencode(out), b"\xffb", err)
+
+    def test_jobs_get_different_choices_then_wait_for_one(self):
+        self.slots(3)
+        a = self.job("a", "--use", "sim=A,B")
+        self.expect("a")
+        b = self.job("b", "--use", "sim=A,B")
+        self.expect("a", "b")
+        self.assertEqual(self.picks(), {"a": ["A"], "b": ["B"]})
+        c = self.job("c", "--use", "sim=A,B")
+        self.stays("a", "b")
+        text = self.status()
+        self.assertIn("using sim=A", text)
+        self.assertIn("needs sim=A,B", text)
+        data = self.data()
+        self.assertEqual(data["running_all"][0]["using"], [{"label": "sim", "choice": "A"}])
+        self.assertEqual(data["waiting"][0]["needs"], [{"label": "sim", "choices": ["A", "B"]}])
+        self.assertTrue(data["waiting"][0]["shared"])
+        self.end(b)
+        self.expect("a", "c")
+        self.assertEqual(self.picks()["c"], ["B"])
+        self.end(a)
+        self.end(c)
+
+    def test_a_choice_clashes_across_labels_and_needs_come_all_at_once(self):
+        self.slots(3)
+        a = self.job("a", "--use", "port=5432")
+        self.expect("a")
+        b = self.job("b", "--use", "sim=A", "--use", "db=5432")
+        c = self.job("c", "--use", "sim=A")
+        self.stays("a")
+        self.end(a)
+        self.expect("b")
+        self.end(b)
+        self.end(c)
+
+    def test_a_valid_assignment_is_found(self):
+        rc, out, err = self.say("--use", "a=X,Y", "--use", "b=X", cmd=("echo", "{a}{b}"))
+        self.assertEqual((rc, out), (0, "YX\n"), err)
+
+    def test_needs_that_can_never_be_met_or_are_malformed_are_refused(self):
+        for flags in (["a=X", "b=X"], ["a"], ["=X"], ["1a=X"], ["a="], ["a=X,"],
+                      ["a=X", "a=Y"], ["a=X", "A=Y"]):
+            args = [word for flag in flags for word in ("--use", flag)]
+            rc, out, err = self.say(*args)
+            self.assertEqual((rc, out), (2, ""), flags)
+            self.assertIn("--use", err)
+        self.assertEqual(self.state()["jobs"], [])
+
+    def test_a_job_that_vanishes_frees_its_choice(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.seed_state(slots=2, jobs=[{
+            "id": "f" * 32, "seq": 1, "pid": dead.pid, "pid_start": "never", "status": "running",
+            "project": "gone", "argv": ["x"], "cwd": "/gone", "key": "k", "shared": True,
+            "using": [{"label": "sim", "choice": "A"}]}])
+        rc, out, err = self.say("--use", "sim=A", cmd=("echo", "{sim}"))
+        self.assertEqual((rc, out), (0, "A\n"), err)
+
+    def test_a_nested_run_uses_what_its_parent_holds(self):
+        self.slots(2)
+        a = self.job("a", "--use", "sim=A")  # so the next one is given B
+        self.expect("a")
+        inner = [*MACQ, "run", "--use", "sim=A,B", "--", "sh", "-c", "echo {sim} $MACQ_USE_SIM"]
+        rc, out, err = self.say("--use", "sim=A,B", cmd=inner)
+        self.assertEqual((rc, out), (0, "B B\n"), err)
+        rc, out, err = self.say("--use", "sim=B", cmd=[*MACQ, "run", "--use", "db=pg", "--", "true"])
+        self.assertEqual(rc, 2, err)
+        self.assertIn("outer run", err)
+        rc, out, err = self.say("--shared", cmd=[*MACQ, "run", "--", "echo", "in"])
+        self.assertEqual((rc, out), (0, "in\n"), err)
+        self.assertIn("not running alone", err)
+        self.end(a)
+
+    def test_a_nested_run_inside_an_exclusive_job_takes_first_choices(self):
+        rc, out, err = self.say(cmd=[*MACQ, "run", "--use", "sim=A,B", "--", "echo", "{sim}"])
+        self.assertEqual((rc, out), (0, "A\n"), err)
+        self.assertNotIn("not running alone", err)
+
+
+for _name in [n for n in vars(Parallel) if n.startswith("test_")]:
+    setattr(Needs, _name, None)
+
+
 class StatusData(Base):
     def data(self):
         rc, out, err = self.finish(self.start(["status", "--json"]))

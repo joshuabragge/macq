@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 compile() {  # <arch> <file>
   swiftc -O -swift-version 5 -target "$1-apple-macosx13.0" -o "$2" \
-    "$here/JSON.swift" "$here/Processes.swift" "$here/Queue.swift" "$here/Run.swift" \
+    "$here/JSON.swift" "$here/Processes.swift" "$here/Queue.swift" "$here/Needs.swift" "$here/Schedule.swift" "$here/Run.swift" \
     "$here/Help.swift" "$here/main.swift"
 }
 

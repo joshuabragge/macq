@@ -281,10 +281,13 @@ struct Build {
     let name: String
 }
 
-/// Watched processes, outermost only, leaving out the running job's own tree. nil if ps failed.
-func outsideBuilds(_ job: Object? = nil) -> [Build]? {
+/// Watched processes, outermost only, leaving out the running jobs' own trees. nil if ps failed.
+func outsideBuilds(_ jobs: [Job] = []) -> [Build]? {
     guard let table = processTable() else { return nil }
-    let ours = Set([job?["pid"]?.int, job?["child_pid"]?.int].compactMap { $0.map { pid_t($0) } })
+    let ours = Set(jobs.flatMap { job in
+        [job["pid"]?.int, job["child_pid"]?.int].compactMap { $0.map { pid_t($0) } }
+            + Array(job.stopping.keys)
+    })
     return table.builds.keys.sorted().compactMap { pid in
         if ours.contains(pid) || table.ancestors(pid).contains(where: {
             ours.contains($0) || table.builds[$0] != nil

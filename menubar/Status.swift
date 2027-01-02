@@ -12,6 +12,12 @@ struct Status: Decodable {
         let runningSeconds: Double
         let usualSeconds: Double?
         let ownerGone: Bool?
+        /// Absent from a macq older than parallel slots.
+        let using: [Held]?
+    }
+    struct Held: Decodable {
+        let label: String
+        let choice: String
     }
     struct Waiting: Decodable {
         let id: String
@@ -38,6 +44,7 @@ struct Status: Decodable {
     let generatedAt: Double
     let recent: [Recent]
     let running: Running?
+    let runningAll: [Running]?
     let waiting: [Waiting]
     let outside: [Outside]?
 }

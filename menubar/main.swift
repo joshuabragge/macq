@@ -106,7 +106,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if state.isOpen { seen = max(seen, shown.asOf ?? 0) }
         let icon: Icon = state.isOpen && shown.icon == .failed ? .busy : shown.icon
         item.button?.image = statusImage(icon, progress: shown.progress,
-                                         waiting: shown.waiting.count, running: shown.hero != nil)
+                                         waiting: shown.waiting.count, running: !shown.heroes.isEmpty)
         item.button?.appearsDisabled = shown.icon == .idle && shown.title.isEmpty
         item.button?.title = shown.title.isEmpty ? "" : " " + shown.title
         item.button?.toolTip = state.isOpen ? nil : shown.tooltip

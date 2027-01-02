@@ -89,11 +89,12 @@ struct PanelView: View {
             if let notice = shown.notice {
                 NoticeCard(title: notice.title, detail: notice.detail, ground: Ink.warnGround)
             }
-            if let hero = shown.hero {
-                HeroCard(hero: hero)
-                    .id(hero.id)
-                    .transition(.asymmetric(
-                        insertion: .offset(y: 18).combined(with: .opacity), removal: .opacity))
+            VStack(spacing: 8) {
+                ForEach(shown.heroes, id: \.id) { hero in
+                    HeroCard(hero: hero)
+                        .transition(.asymmetric(
+                            insertion: .offset(y: 18).combined(with: .opacity), removal: .opacity))
+                }
             }
             if shown.isClear { clear }
             if !shown.waiting.isEmpty { queue }

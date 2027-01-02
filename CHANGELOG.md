@@ -7,6 +7,12 @@ All notable changes to macq are documented here. The format follows
 
 ### Added
 
+- `macq slots <n>` lets several jobs run at once. A job runs beside others only if it says
+  `--shared` or `--use`. Update every copy of macq before raising it above 1.
+- `--use label=choice,choice` names what a job needs (simulators, ports, databases,
+  devices); macq picks a free one and passes it to the command.
+- The menu bar app and Paseo badge show every running job. `status --json` adds `slots`,
+  `running_all`, `shared`, `needs` and `using`.
 - `macq status --json` is now a versioned public contract (queue-state schema v1,
   `docs/schemas/queue-state-v1.md`), with compatibility rules for consumers and adapter
   etiquette for widgets and agents. (#4)
