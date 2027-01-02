@@ -10,16 +10,16 @@ export const queueSnapshot = defineRpc({
   output: z.object({
     /** Unix seconds when macq produced the snapshot. */
     generatedAt: z.number(),
-    /** The job holding the slot, if any. */
-    running: z
-      .object({
+    /** The running jobs, the one that started first first. */
+    running: z.array(
+      z.object({
         cwd: z.string(),
         project: z.string(),
         seconds: z.number(),
         /** Usual duration of this command from history; null without history. */
         usualSeconds: z.number().nullable(),
-      })
-      .nullable(),
+      }),
+    ),
     waiting: z.array(
       z.object({
         place: z.number().int(),

@@ -57,7 +57,12 @@ function badgeFor(
   cwd: string | undefined,
 ): Badge {
   if (!queue || !cwd) return null;
-  const runningMine = queue.running && isMine(queue.running.cwd, cwd);
+  // Seconds a job probably has left; without a usual duration it sorts last.
+  const remaining = (job: Queue["running"][number]) =>
+    job.usualSeconds != null ? Math.max(job.usualSeconds - job.seconds, 0) : Infinity;
+  const runningMine = queue.running
+    .filter((job) => isMine(job.cwd, cwd))
+    .sort((a, b) => remaining(a) - remaining(b))[0];
   const waitingMine = queue.waiting.filter((job) => isMine(job.cwd, cwd));
   const eta = (job: Queue["waiting"][number]) =>
     job.startsInSeconds != null ? ` · ~${prettySpan(job.startsInSeconds)}` : "";
@@ -65,16 +70,13 @@ function badgeFor(
   const queued = (first: Queue["waiting"][number], tone: "info" | "warning"): Badge =>
     ({ icon: waitingIcon, label: `#${first.place}${eta(first)}`, tone });
   // Blocked behind another workspace's running job: the one state worth flagging.
-  if (waitingMine.length > 0 && queue.running && !runningMine) {
+  if (waitingMine.length > 0 && queue.running.length > 0 && !runningMine) {
     return queued(waitingMine[0], "warning");
   }
-  if (runningMine && queue.running) {
+  if (runningMine) {
     // More of ours queued behind our own running job: normal pipeline, not a warning.
     if (waitingMine.length > 0) return queued(waitingMine[0], "info");
-    const left =
-      queue.running.usualSeconds != null
-        ? Math.max(queue.running.usualSeconds - queue.running.seconds, 0)
-        : null;
+    const left = Number.isFinite(remaining(runningMine)) ? remaining(runningMine) : null;
     // Without a known usual duration there is no honest estimate; a stable
     // label beats a ticking elapsed count that changes on every poll.
     return {
