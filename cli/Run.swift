@@ -64,10 +64,10 @@ private func runAtOnce(_ command: [[CChar]], _ limit: Int?) -> Int {
     return replaceWith(command)
 }
 
-func run(_ command: [[CChar]], ahead: Bool, limit requested: Int?) -> Int {
+func run(_ command: [[CChar]], ahead: Bool, shared: Bool, limit requested: Int?) -> Int {
     // macq inside a job that already holds the slot: waiting would deadlock
     if let token = environmentValue("MACQ_JOB"),
-       withState({ $0.running?.id }) == token {
+       withState({ $0.runningAll.contains { $0.id == token } }) {
         return runAtOnce(command, requested)
     }
     // queued jobs wait for an outside build, so queueing inside it could never finish
@@ -89,7 +89,7 @@ func run(_ command: [[CChar]], ahead: Bool, limit requested: Int?) -> Int {
     free(folder)
     let argv = command.map { $0.withUnsafeBufferPointer { String(cString: $0.baseAddress!) } }
     let code = CodeState(cwd)
-    let (project, key) = projectAndKey(cwd, argv)
+    let (project, key, top) = projectAndKey(cwd, argv)
     guard let mine = startTimes([getpid()])?[getpid()] else {
         say("cannot read the process list, so cannot join the queue")
         return 1
@@ -102,6 +102,7 @@ func run(_ command: [[CChar]], ahead: Bool, limit requested: Int?) -> Int {
         ("commit", JSON(code.commit)), ("dirty", JSON(code.dirty)),
         ("joined_at", .double(now())), ("limit", .int(limit)),
         ("session", JSON(environmentValue("OPENCODE_SESSION_ID"))),
+        ("folder", .string(top)), ("shared", .bool(shared)), ("rules", .int(rulesVersion)),
     ])
     watchSignals()
     defer { withState { state in state.jobs = state.jobs.filter { $0.id != job.id } } }
@@ -172,14 +173,14 @@ private func waitAndStart(_ job: inout Job, _ command: [[CChar]]) -> Outcome {
     while true {
         if let signum = stopSignal { return .stopped(signum) }
         let ours = job
-        let look: (cancelled: Bool, entry: Job?, place: Int, holder: Job?) = withState { state in
+        let look: (cancelled: Bool, entry: Job?, place: Int, holders: [Job], slots: Int) = withState { state in
             state.restore(ours)
             if state.jobs.contains(where: { $0.id == ours.id && $0.status == "cancelled" }) {
-                return (true, nil, 0, nil)
+                return (true, nil, 0, [], 1)
             }
             let queue = state.waiting
             let at = queue.firstIndex { $0.id == ours.id }!
-            return (false, queue[at], at + 1, state.running)
+            return (false, queue[at], at + 1, state.runningAll, state.slots)
         }
         if look.cancelled {
             say("finished, exit \(cancelledCode), cancelled before it ran")
@@ -187,14 +188,18 @@ private func waitAndStart(_ job: inout Job, _ command: [[CChar]]) -> Outcome {
         }
         job = look.entry!  // someone may have moved us
         let place = look.place
-        let myTurn = place == 1 && look.holder == nil
-        if place == 1, let holder = look.holder, let limit = holder.limit,
-           awake() - (holder["started_awake"]?.number ?? 0) > Double(limit) {
-            stopOrphan(holder)
+        let myTurn = place == 1 && mayStart(job, running: look.holders, slots: look.slots)
+        if place == 1 {
+            for holder in look.holders {
+                if let limit = holder.limit,
+                   awake() - (holder["started_awake"]?.number ?? 0) > Double(limit) {
+                    stopOrphan(holder)
+                }
+            }
         }
         var outside: [Build]? = nil
         if myTurn {
-            outside = outsideBuilds()
+            outside = outsideBuilds(look.holders)
             if outside?.isEmpty == true {
                 if let outcome = start(&job, command) { return outcome }
                 continue
@@ -208,7 +213,7 @@ private func waitAndStart(_ job: inout Job, _ command: [[CChar]]) -> Outcome {
         } else { note = "cannot list processes; not starting until I can" }
         if note != said {
             if !myTurn {  // scan without the lock: every waiter does this on each handoff
-                outside = outsideBuilds(withState { $0.running })
+                outside = outsideBuilds(withState { $0.runningAll })
             }
             let id = job.id
             let wait = withState { estimatedWaits($0, outside)[id] }
@@ -226,8 +231,9 @@ private func start(_ job: inout Job, _ command: [[CChar]]) -> Outcome? {
     let ours = job
     let result: (Outcome?, Job?) = withState { state in
         let queue = state.waiting
-        guard state.running == nil, let entry = queue.first, entry.id == ours.id,
-              outsideBuilds()?.isEmpty == true else { return (nil, nil) }
+        guard let entry = queue.first, entry.id == ours.id,
+              mayStart(entry, running: state.runningAll, slots: state.slots),
+              outsideBuilds(state.runningAll)?.isEmpty == true else { return (nil, nil) }
         let joined = CodeState(ours["commit"], ours["dirty"])
         if code != joined {
             say("CODE CHANGED while waiting: joined at commit \(joined.description), "
