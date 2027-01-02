@@ -30,6 +30,7 @@ constraint must not need a redesign.
 - `macq slots` prints the count; `macq slots <n>` sets it (whole number, 1 or more).
 - It is stored with the queue state in `MACQ_HOME`, not in an environment variable, so
   every session sees the same number. Losing the state falls back to 1.
+- Changing it is for the owner of the Mac, under the same agent rule as `--next`.
 - Lowering it stops nothing; running jobs finish.
 
 ### What a job declares
@@ -46,10 +47,15 @@ constraint must not need a redesign.
   costs waiting; a missed one breaks a test run.
 - All of a job's needs are granted together when it starts, never piecemeal. Needs are
   matched so that a valid assignment is found whenever one exists, preferring earlier
-  choices. One job never gets the same choice for two labels.
+  choices. One job never gets the same choice for two labels. Ties are settled in
+  declaration order: the first label takes its earliest choice that still lets the rest be
+  met, then the next.
+- At join, needs are matched with nothing held. If that fails (`a=X b=X`), exit 2 without
+  joining, since the job would block the queue for ever.
 - The command gets each pick as `{label}` replaced inside its arguments and as
   `MACQ_USE_<LABEL>` (label upper-cased; labels must be unique ignoring case). Braces that
-  do not name a declared label are left alone.
+  do not name a declared label are left alone, as is `{label}` preceded by `$`. Replacement
+  is one pass over every argument, program name included, on the raw bytes.
 
 ### When the job at the front starts
 
@@ -64,12 +70,22 @@ Order is strict: if the front job cannot start, nobody behind it does.
 ### Builds started without macq
 
 They declare nothing, so queued jobs wait for them, as today. A running job's whole
-process tree, for every running job, must never be counted as an outside build.
+process tree, for every running job, is not an outside build: exclude each one's `pid`, `child_pid`
+and recorded `stopping` processes and everything below them. At start, take that list from
+the same locked state as the other checks. A build detached from its parents may still
+look outside, which only costs waiting.
 
 ### Nested runs
 
-A `macq run` inside any running job runs at once, as today. Its `--use` is ignored with a
-note; `{label}` and `MACQ_USE_<LABEL>` take the first choice.
+A `macq run` inside any running job runs at once, as today. The parent token is compared
+against every running job.
+
+- Parent exclusive: its needs take first choices (matched as above).
+- Parent opted in: each need is met only from the parent's picks, preferring the same
+  label. If it cannot be, run nothing and exit 2, saying to declare it on the outer run.
+  An unmarked nested run proceeds with a note that it is not running alone.
+- Inside an outside build: choose from what no running job holds; if that is impossible,
+  exit 2.
 
 ### Unchanged per job
 
@@ -86,18 +102,36 @@ or on an outside build.
 ### Older copies of macq on the same queue
 
 A job without the new fields is exclusive. An older copy starts only when nothing is
-running, so mixing versions is safe but not parallel.
+running, so waiting jobs stay safe. Nested runs do not: an older copy recognises only the
+first running job as its parent, so inside another it queues behind its own parent until
+the time limit. The README says to update every copy before setting slots above 1.
+
+## Newer copies of macq on the same queue
+
+Each job stores `rules: 1`. A copy that sees a higher number than it knows treats that job
+as exclusive, so later kinds of restriction are safe beside this version.
 
 ## Status and apps
 
-- `status --json` stays version 1. `running` keeps its meaning as the longest-running job.
-  New fields, all additive: top-level `slots` and `running_all` (oldest first, includes
-  `running`); per job `shared`, `needs` (label to choices), and on running jobs `using`
-  (label to pick).
+- `status --json` stays version 1. `running` is the running job that started first.
+  Additive fields: top-level `slots` and `running_all` (by start time, includes `running`);
+  per job `shared` (true when opted in by either flag, and stored that way) and `needs`
+  (`[{"label","choices"}]`, in declaration order); on running jobs `using`
+  (`[{"label","choice"}]`). `argv` is the command as queued, before substitution.
 - `macq status` lists every running job, what it holds, and what waiting jobs need.
 - Menu bar app: a card per running job. The icon's top bar shows the job closest to
-  finishing; the text beside it follows the same job. An older app still shows one.
+  finishing; the text beside it follows the same job. An older app still shows one, and may
+  list the others as outside the queue.
 - Paseo badge: finds the workspace's job among all running jobs.
+- App and badge treat the new fields as optional, falling back to `running` alone.
+- In estimates, a job of unknown duration never ends: jobs that need it to end are
+  `unknown`, as is everyone behind them.
+
+## Telling agents
+
+README, `--help` and agent instructions say: name simulators and devices by UDID, ports by
+number, files and local databases by absolute path; and `--use` must list everything the
+job needs, because naming only some gives up the protection of running alone.
 
 ## Approaches
 
