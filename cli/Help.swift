@@ -6,11 +6,14 @@ usage:
   macq status [--json]              running, waiting, expected starts, recent results
   macq run --next -- <command>      join at the front of the waiting jobs
   macq run --limit 3h -- <command>  stop it if it runs longer than this (default 2h)
+  macq run --shared -- <command>    may run beside other jobs
+  macq run --use sim=A,B -- <cmd>   needs one of these, and may run beside other jobs
+  macq slots [n]                    how many jobs may run at once (default 1)
   macq cancel <id>                  drop a waiting job
   macq next <id>                    move a waiting job to the front
   macq move <id> <place>            move a waiting job to a place (1 is next)
 
-Get in line by default. --next, next and move are for the owner of the Mac:
+Get in line by default. --next, next, move and slots <n> are for the owner of the Mac:
 coding agents use them only when that person asks, and cancel only jobs they
 queued themselves.
 
@@ -22,7 +25,14 @@ Waiting can outlast a session's command time limit. Start it detached and check 
   tail "$LOG"          # "macq: finished, exit N" is the last line when done
 
 Notes:
-  * One job at a time, first come first served unless reordered. Run from your own git worktree.
+  * One job at a time unless the owner raises "macq slots". First come first served unless
+    reordered. Run from your own git worktree.
+  * With more slots, a job still runs alone unless it says --shared or --use. Jobs from
+    one folder never run together.
+  * --use label=choice,choice (repeatable) is one thing the job needs. macq picks a free
+    choice, replaces {label} in the command and sets MACQ_USE_<LABEL>. List everything the
+    job needs. Name simulators and devices by UDID, ports by number, files and local
+    databases by absolute path.
   * <id> is the code in [brackets] in "macq status"; 4 or more characters of it will do.
   * A job run by macq is stopped when it passes its time limit: 2h from when it
     starts, not counting the wait. It gets TERM, then KILL 30s later, and exits

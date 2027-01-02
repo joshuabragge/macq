@@ -55,5 +55,10 @@ let agentInstructions = """
     Run every xcodebuild and swift test as `macq run -- <command>`. Start long waits detached \
     with a log and check `macq status`. Get in line: use `--next`, `macq next` or `macq move` only \
     when I ask you to. `macq cancel` only jobs you queued yourself, unless I ask. A job is stopped \
-    after 2 hours; pass `--limit` if one really needs longer. Never stop another session's run.
+    after 2 hours; pass `--limit` if one really needs longer. Never stop another session's run. \
+    If a job can run beside others, say what it needs: `--use sim=<UDID>,<UDID>` (macq picks a \
+    free one and replaces `{sim}` in the command), or `--shared` if it needs nothing. List \
+    everything it needs, or leave both off and it runs alone. Name simulators and devices by UDID, \
+    ports by number, files and local databases by absolute path. Do not change `macq slots` unless \
+    I ask.
     """
