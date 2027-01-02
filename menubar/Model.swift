@@ -37,7 +37,8 @@ struct Presentation: Equatable {
     var tooltip = "Nothing running"
     var summary = "Idle"
     var progress = 0.0
-    var hero: Hero? = nil
+    /// One card per running job, the one that started first first.
+    var heroes: [Hero] = []
     var waiting: [WaitRow] = []
     var notice: Notice? = nil
     var outside: [String] = []
@@ -175,7 +176,9 @@ private func hero(_ job: Status.Running) -> Hero {
     }
     if job.ownerGone == true { detail += " (owner gone)" }
     return Hero(id: job.id, name: placeName(job.cwd, job.project),
-                sub: subtitle(job.project, job.argv),
+                sub: ([subtitle(job.project, job.argv)]
+                    + (job.using ?? []).map { oneLine("\($0.label)=\($0.choice)") })
+                    .joined(separator: " · "),
                 big: big, bigNote: note, detail: detail,
                 tooltip: jobTooltip(job.argv, job.cwd), fraction: fraction, overdue: overdue)
 }
@@ -201,13 +204,20 @@ func present(_ result: Result<Status, FetchError>, seen: Double) -> Presentation
     }
 
     let queued = status.waiting.count
-    if let job = status.running {
+    let running = status.runningAll ?? status.running.map { [$0] } ?? []
+    shown.heroes = running.map(hero)
+    /// Seconds a job probably has left: none once overdue, for ever without a usual time.
+    func left(_ job: Status.Running) -> Double {
+        guard let usual = job.usualSeconds, usual > 0 else { return .infinity }
+        return max(0, usual - job.runningSeconds)
+    }
+    // the menu bar has room for one: the job closest to finishing
+    if let job = running.min(by: { left($0) < left($1) }) {
         let card = hero(job)
-        shown.hero = card
         shown.progress = card.fraction ?? 0
         shown.title = card.overdue ? card.big + "+" : card.big
         shown.tooltip = card.bigNote == "so far" ? "\(card.big) so far" : "about \(card.big) left"
-        shown.summary = "Running"
+        shown.summary = running.count == 1 ? "Running" : "\(running.count) running"
     }
     shown.waiting = status.waiting.map { job in
         waitRow(job, generatedAt: status.generatedAt)
@@ -305,9 +315,9 @@ func render(_ shown: Presentation, now: Double? = nil) -> String {
     if let notice = shown.notice {
         lines += ["Notice: \(notice.title)", "  \(notice.detail)"]
     }
-    if let job = shown.hero {
-        lines += ["Running", "  \(job.name)  ·  \(job.big) \(job.bigNote)", "  \(job.sub)",
-                  "  \(job.detail)"]
+    if !shown.heroes.isEmpty { lines.append("Running") }
+    for job in shown.heroes {
+        lines += ["  \(job.name)  ·  \(job.big) \(job.bigNote)", "  \(job.sub)", "  \(job.detail)"]
         tip(job.tooltip)
     }
     if shown.isClear { lines.append("Queue is clear") }
