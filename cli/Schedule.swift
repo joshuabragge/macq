@@ -13,9 +13,10 @@ extension Object {
 }
 
 func mayStart(_ job: Job, running: [Job], slots: Int) -> Bool {
-    if running.isEmpty { return true }
+    if running.isEmpty { return true }  // its needs could all be met: checked when it joined
     return running.count < slots && !job.exclusive
         && !running.contains { $0.exclusive || $0.folder == job.folder }
+        && assign(job.needs, held: held(running)) != nil
 }
 
 /// {job id: seconds until it starts} for every waiting job whose start can be estimated: the
@@ -36,7 +37,9 @@ func estimatedWaits(_ state: State, _ outside: [Build]?) -> [String: Double] {
             active.removeAll { $0.end <= next }
         }
         waits[job.id] = clock
-        active.append((job, expected(job.key, state.history).map { clock + $0 } ?? .infinity))
+        var started = job
+        started["using"] = stored(assign(job.needs, held: held(active.map(\.job))) ?? [])
+        active.append((started, expected(job.key, state.history).map { clock + $0 } ?? .infinity))
     }
     return waits
 }

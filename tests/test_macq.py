@@ -880,6 +880,113 @@ class Parallel(Base):
             self.end(job)
 
 
+class Needs(Parallel):
+    """--use. Inherits the helpers; the tests of Parallel are not run again."""
+
+    def say(self, *flags, cmd=("echo", "ok"), name="x", **kw):
+        return self.finish(self.start(["run", *flags, "--", *cmd], cwd=self.folder(name), **kw),
+                           timeout=30)
+
+    def picks(self):
+        return {os.path.basename(j["cwd"]): [u["choice"] for u in j["using"]]
+                for j in self.running()}
+
+    def test_the_command_is_given_its_picks(self):
+        rc, out, err = self.say("--use", "sim=iPhone 16,other", "--use", "db_1=pg", cmd=(
+            "sh", "-c", 'printf "%s|" "$@" "$MACQ_USE_SIM" "$MACQ_USE_DB_1"', "-",
+            "name={sim}", "{db_1}{sim}", "{nope}", "${sim}", "{sim"))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "name=iPhone 16|pgiPhone 16|{nope}|${sim}|{sim|iPhone 16|pg|")
+
+    def test_bytes_that_are_not_text_are_kept(self):
+        p = self.start(["run", "--use", "a=b", "--", "printf", "%s", os.fsdecode(b"\xff{a}")],
+                       cwd=self.folder("x"))
+        p.stdout.reconfigure(errors="surrogateescape")
+        rc, out, err = self.finish(p)
+        self.assertEqual(os.fsencode(out), b"\xffb", err)
+
+    def test_jobs_get_different_choices_then_wait_for_one(self):
+        self.slots(3)
+        a = self.job("a", "--use", "sim=A,B")
+        self.expect("a")
+        b = self.job("b", "--use", "sim=A,B")
+        self.expect("a", "b")
+        self.assertEqual(self.picks(), {"a": ["A"], "b": ["B"]})
+        c = self.job("c", "--use", "sim=A,B")
+        self.stays("a", "b")
+        text = self.status()
+        self.assertIn("using sim=A", text)
+        self.assertIn("needs sim=A,B", text)
+        data = self.data()
+        self.assertEqual(data["running_all"][0]["using"], [{"label": "sim", "choice": "A"}])
+        self.assertEqual(data["waiting"][0]["needs"], [{"label": "sim", "choices": ["A", "B"]}])
+        self.assertTrue(data["waiting"][0]["shared"])
+        self.end(b)
+        self.expect("a", "c")
+        self.assertEqual(self.picks()["c"], ["B"])
+        self.end(a)
+        self.end(c)
+
+    def test_a_choice_clashes_across_labels_and_needs_come_all_at_once(self):
+        self.slots(3)
+        a = self.job("a", "--use", "port=5432")
+        self.expect("a")
+        b = self.job("b", "--use", "sim=A", "--use", "db=5432")
+        c = self.job("c", "--use", "sim=A")
+        self.stays("a")
+        self.end(a)
+        self.expect("b")
+        self.end(b)
+        self.end(c)
+
+    def test_a_valid_assignment_is_found(self):
+        rc, out, err = self.say("--use", "a=X,Y", "--use", "b=X", cmd=("echo", "{a}{b}"))
+        self.assertEqual((rc, out), (0, "YX\n"), err)
+
+    def test_needs_that_can_never_be_met_or_are_malformed_are_refused(self):
+        for flags in (["a=X", "b=X"], ["a"], ["=X"], ["1a=X"], ["a="], ["a=X,"],
+                      ["a=X", "a=Y"], ["a=X", "A=Y"]):
+            args = [word for flag in flags for word in ("--use", flag)]
+            rc, out, err = self.say(*args)
+            self.assertEqual((rc, out), (2, ""), flags)
+            self.assertIn("--use", err)
+        self.assertEqual(self.state()["jobs"], [])
+
+    def test_a_job_that_vanishes_frees_its_choice(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.seed_state(slots=2, jobs=[{
+            "id": "f" * 32, "seq": 1, "pid": dead.pid, "pid_start": "never", "status": "running",
+            "project": "gone", "argv": ["x"], "cwd": "/gone", "key": "k", "shared": True,
+            "using": [{"label": "sim", "choice": "A"}]}])
+        rc, out, err = self.say("--use", "sim=A", cmd=("echo", "{sim}"))
+        self.assertEqual((rc, out), (0, "A\n"), err)
+
+    def test_a_nested_run_uses_what_its_parent_holds(self):
+        self.slots(2)
+        a = self.job("a", "--use", "sim=A")  # so the next one is given B
+        self.expect("a")
+        inner = [*MACQ, "run", "--use", "sim=A,B", "--", "sh", "-c", "echo {sim} $MACQ_USE_SIM"]
+        rc, out, err = self.say("--use", "sim=A,B", cmd=inner)
+        self.assertEqual((rc, out), (0, "B B\n"), err)
+        rc, out, err = self.say("--use", "sim=B", cmd=[*MACQ, "run", "--use", "db=pg", "--", "true"])
+        self.assertEqual(rc, 2, err)
+        self.assertIn("outer run", err)
+        rc, out, err = self.say("--shared", cmd=[*MACQ, "run", "--", "echo", "in"])
+        self.assertEqual((rc, out), (0, "in\n"), err)
+        self.assertIn("not running alone", err)
+        self.end(a)
+
+    def test_a_nested_run_inside_an_exclusive_job_takes_first_choices(self):
+        rc, out, err = self.say(cmd=[*MACQ, "run", "--use", "sim=A,B", "--", "echo", "{sim}"])
+        self.assertEqual((rc, out), (0, "A\n"), err)
+        self.assertNotIn("not running alone", err)
+
+
+for _name in [n for n in vars(Parallel) if n.startswith("test_")]:
+    setattr(Needs, _name, None)
+
+
 class StatusData(Base):
     def data(self):
         rc, out, err = self.finish(self.start(["status", "--json"]))

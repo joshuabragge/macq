@@ -59,21 +59,28 @@ private func cannotStart(_ command: [[CChar]], _ error: Int32) -> Int {
     return error == ENOENT ? 127 : 126
 }
 
-private func runAtOnce(_ command: [[CChar]], _ limit: Int?) -> Int {
+private func runAtOnce(_ command: [[CChar]], _ limit: Int?, _ needs: [Need], parent: Job?) -> Int {
     if (limit ?? 0) > 0 { say("--limit has no effect inside another run") }
-    return replaceWith(command)
+    guard let picks = nestedPicks(needs, parent: parent, running: withState { $0.runningAll })
+    else { return 2 }
+    for (name, value) in useEnvironment(picks) { setenv(name, value, 1) }
+    return replaceWith(command.map { substitute($0, picks) })
 }
 
-func run(_ command: [[CChar]], ahead: Bool, shared: Bool, limit requested: Int?) -> Int {
+func run(_ command: [[CChar]], ahead: Bool, shared: Bool, needs: [Need],
+         limit requested: Int?) -> Int {
     // macq inside a job that already holds the slot: waiting would deadlock
     if let token = environmentValue("MACQ_JOB"),
-       withState({ $0.runningAll.contains { $0.id == token } }) {
-        return runAtOnce(command, requested)
+       let parent = withState({ $0.runningAll.first { $0.id == token } }) {
+        if !parent.exclusive && !shared && needs.isEmpty && withState({ $0.slots }) > 1 {
+            say("inside a job that shares the Mac, so this is not running alone")
+        }
+        return runAtOnce(command, requested, needs, parent: parent)
     }
     // queued jobs wait for an outside build, so queueing inside it could never finish
     if let outer = enclosingBuild() {
         say("already inside a \(outer) run started without macq; running now")
-        return runAtOnce(command, requested)
+        return runAtOnce(command, requested, needs, parent: nil)
     }
 
     var limit = requested ?? defaultLimit
@@ -102,7 +109,7 @@ func run(_ command: [[CChar]], ahead: Bool, shared: Bool, limit requested: Int?)
         ("commit", JSON(code.commit)), ("dirty", JSON(code.dirty)),
         ("joined_at", .double(now())), ("limit", .int(limit)),
         ("session", JSON(environmentValue("OPENCODE_SESSION_ID"))),
-        ("folder", .string(top)), ("shared", .bool(shared)), ("rules", .int(rulesVersion)),
+        ("folder", .string(top)), ("shared", .bool(shared || !needs.isEmpty)), ("needs", stored(needs)), ("rules", .int(rulesVersion)),
     ])
     watchSignals()
     defer { withState { state in state.jobs = state.jobs.filter { $0.id != job.id } } }
@@ -242,15 +249,22 @@ private func start(_ job: inout Job, _ command: [[CChar]]) -> Outcome? {
         // a signal from here on belongs to the command
         if let signum = stopSignal { return (.stopped(signum), nil) }
         say("starting \(commandLine(ours.argv))")
-        let child = spawn(command, extra: ["MACQ_JOB": ours.id])
+        // mayStart has just found this possible
+        let picks = assign(entry.needs, held: held(state.runningAll)) ?? []
+        for pick in picks { say("using \(pick.label)=\(pick.choice)") }
+        let words = command.map { substitute($0, picks) }
+        var extra = useEnvironment(picks)
+        extra["MACQ_JOB"] = ours.id
+        let child = spawn(words, extra: extra)
         if child.error != 0 {
-            let status = cannotStart(command, child.error)
+            let status = cannotStart(words, child.error)
             state.remember(entry, "failed", status)
             return (.exit(status), nil)
         }
         let started = startTimes([child.pid])?[child.pid]
         state.update(ours.id) { entry in
             entry["status"] = .string("running")
+            entry["using"] = stored(picks)
             entry["started_at"] = .double(now())
             entry["started_awake"] = .double(awake())
             entry["start_commit"] = JSON(code.commit)

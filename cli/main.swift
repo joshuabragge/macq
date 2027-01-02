@@ -12,6 +12,8 @@ func snapshot() -> Object {
     let running: [JSON] = state.runningAll.map { job in
         var entry = Object(shared.map { ($0, job[$0] ?? .null) })
         entry["shared"] = .bool(job.shared)
+        entry["needs"] = stored(job.needs)
+        entry["using"] = stored(job.using)
         let owner = startTimes([job.pid])
         entry["commit"] = job["start_commit"] ?? .null
         entry["dirty"] = job["start_dirty"] ?? .null
@@ -29,6 +31,7 @@ func snapshot() -> Object {
         var entry = Object((shared + ["commit", "dirty"]).map { ($0, job[$0] ?? .null) })
         entry["place"] = .int(index + 1)
         entry["shared"] = .bool(job.shared)
+        entry["needs"] = stored(job.needs)
         entry["moved"] = .bool(job["moved"]?.bool ?? false)
         entry["starts_in_seconds"] = JSON(waits[job.id].map(hundredths))
         entry["limit_seconds"] = JSON(job.limit)
@@ -65,6 +68,9 @@ func status(asJSON: Bool) -> Int {
         let gone = current["owner_gone"]?.bool == true
             ? ", its owner is gone but the command is still running" : ""
         print("  for \(prettySpan(current["running_seconds"]?.number ?? 0)), usually \(usual), \(limit)\(gone)")
+        if !current.using.isEmpty {
+            print("  using " + current.using.map { "\($0.label)=\($0.choice)" }.joined(separator: ", "))
+        }
     }
     if !running.isEmpty {
     } else if outside == nil {
@@ -86,6 +92,10 @@ func status(asJSON: Bool) -> Int {
               + "expected start: \(prettyStart(job["starts_in_seconds"]?.number))"
               + (job["moved"]?.bool == true ? "  (moved)" : ""))
         print("     \(commandLine(job.argv))  (\(job.cwd))")
+        if !job.needs.isEmpty {
+            print("     needs " + job.needs.map { "\($0.label)=\($0.choices.joined(separator: ","))" }
+                .joined(separator: " and "))
+        }
     }
     let recent = data["recent"]?.array?.compactMap(\.object) ?? []
     if !recent.isEmpty { print("Recent:") }
@@ -169,7 +179,7 @@ func slots(_ wanted: String?) -> Int {
 
 /// `macq run`: the options, then "--", then the command.
 func parseRun(_ args: [String], _ raw: [[CChar]]) -> Int? {
-    var ahead = false, shared = false, limit: Int? = nil, at = 0
+    var ahead = false, shared = false, needs: [Need] = [], limit: Int? = nil, at = 0
     while at < args.count && args[at] != "--" {
         if args[at] == "--next" {
             ahead = true
@@ -177,6 +187,18 @@ func parseRun(_ args: [String], _ raw: [[CChar]]) -> Int? {
         } else if args[at] == "--shared" {
             shared = true
             at += 1
+        } else if args[at] == "--use" && at + 1 < args.count {
+            guard let need = parseNeed(args[at + 1]) else {
+                say("--use '\(args[at + 1])': use label=choice or label=choice,choice; "
+                    + "a label is letters, digits and _")
+                return 2
+            }
+            if needs.contains(where: { $0.label.lowercased() == need.label.lowercased() }) {
+                say("--use \(need.label): each label once; list its choices with commas")
+                return 2
+            }
+            needs.append(need)
+            at += 2
         } else if args[at] == "--limit" && at + 1 < args.count {
             guard let parsed = parseLimit(args[at + 1]) else {
                 say("--limit '\(args[at + 1])': use a time such as 45s, 30m or 1h30m, or none")
@@ -189,7 +211,12 @@ func parseRun(_ args: [String], _ raw: [[CChar]]) -> Int? {
         }
     }
     if args.count - at < 2 { return nil }
-    return run(Array(raw[(at + 1)...]), ahead: ahead, shared: shared, limit: limit)
+    if assign(needs, held: []) == nil {
+        say("--use: these can never all be met, as one choice cannot serve two labels")
+        return 2
+    }
+    return run(Array(raw[(at + 1)...]), ahead: ahead, shared: shared, needs: needs,
+               limit: limit)
 }
 
 func main() -> Int {
